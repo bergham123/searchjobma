@@ -328,5 +328,17 @@
    "job": ""
   },
   "count": 1
+ },
+ {
+  "t": "2026-12-12T16:18:05.615Z",
+  "type": "search",
+  "q": {
+   "city": "",
+   "gender": "",
+   "minAge": "",
+   "maxAge": "",
+   "job": ""
+  },
+  "count": 1
  }
 ]

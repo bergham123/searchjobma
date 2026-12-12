@@ -1,0 +1,20 @@
+name = "searchjobma"
+main = "worker.js"
+compatibility_date = "2024-11-01"
+
+# KV: comptes (hash des mots de passe), sessions, codes de reset
+# Création :  npx wrangler kv namespace create AUTH_KV   (puis colle l'id ci-dessous)
+[[kv_namespaces]]
+binding = "AUTH_KV"
+id = "PUT_YOUR_KV_ID_HERE"
+
+[vars]
+GITHUB_OWNER = "bergham123"
+GITHUB_REPO = "searchjobma"
+GITHUB_BRANCH = "main"
+WORKFLOW_FILE = "notify.yaml"        # fichier dans .github/workflows/ lancé par les entreprises
+MAIL_FROM = "SearchJobMA <onboarding@resend.dev>"
+
+# Secrets (ne jamais les mettre ici) :
+#   npx wrangler secret put GITHUB_TOKEN      (contents: read/write + actions: write)
+#   npx wrangler secret put RESEND_API_KEY    (pour l'email de reset du mot de passe)

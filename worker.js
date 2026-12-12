@@ -1,546 +1,780 @@
-// SearchJobMA — Cloudflare Worker (API + SPA dans un seul fichier)
-// Données publiques dans le repo GitHub, hash des mots de passe + sessions dans KV.
+// SocialPulse — Cloudflare Worker (API + SPA)
+// تخزين: KV للجلسات + GitHub للبيانات العامة (people.json)
 
-// ───────────── Listes ─────────────
-const CITIES = [["Casablanca",33.5731,-7.5898],["Rabat",34.0209,-6.8416],["Salé",34.0531,-6.7985],["Témara",33.9280,-6.9060],["Fès",34.0331,-5.0003],["Marrakech",31.6295,-7.9811],["Tanger",35.7595,-5.8340],["Agadir",30.4278,-9.5981],["Meknès",33.8935,-5.5473],["Oujda",34.6867,-1.9114],["Kénitra",34.2610,-6.5802],["Tétouan",35.5785,-5.3684],["Safi",32.2994,-9.2372],["Mohammedia",33.6861,-7.3829],["El Jadida",33.2316,-8.5007],["Béni Mellal",32.3373,-6.3498],["Nador",35.1740,-2.9287],["Taza",34.2100,-4.0100],["Settat",33.0010,-7.6166],["Berrechid",33.2655,-7.5870],["Khouribga",32.8811,-6.9063],["Larache",35.1932,-6.1561],["Khémisset",33.8240,-6.0663],["Guelmim",28.9870,-10.0574],["Berkane",34.9200,-2.3200],["Taourirt",34.4070,-2.8970],["Errachidia",31.9314,-4.4244],["Ouarzazate",30.9335,-6.9370],["Laâyoune",27.1253,-13.1625],["Dakhla",23.6848,-15.9580],["Al Hoceïma",35.2517,-3.9372],["Chefchaouen",35.1688,-5.2636],["Ifrane",33.5228,-5.1106],["Essaouira",31.5085,-9.7595],["Tiznit",29.6974,-9.7316],["Taroudant",30.4703,-8.8770],["Inezgane",30.3553,-9.5389],["Sidi Kacem",34.2214,-5.7077],["Sidi Slimane",34.2650,-5.9260],["Ksar El Kébir",35.0017,-5.9037],["Asilah",35.4650,-6.0340],["Fnideq",35.8490,-5.3570],["Martil",35.6190,-5.2740],["Midelt",32.6800,-4.7300],["Khénifra",32.9340,-5.6680],["Azrou",33.4340,-5.2210],["Youssoufia",32.2460,-8.5300],["Skhirat",33.8500,-7.0300],["Oued Zem",32.8630,-6.5730],["Fkih Ben Salah",32.5000,-6.6900],["Guercif",34.2270,-3.3530],["Jerada",34.3100,-2.1600],["Zagora",30.3320,-5.8380],["Tan-Tan",28.4380,-11.1030],["Sefrou",33.8300,-4.8300]];
-const JOBS = ["عامل دواجن","مربي مواشي","عامل فلاحي","سائق جرار","بناء","جباص (بلاطري)","صباغ","كهربائي","سباك","نجار","لحام","مبلط (زلايجي)","سائق","موزع / ليفريزون","مسؤول مخزن","بائع","كاشير","نادل","طباخ","حارس أمن","عاملة نظافة","ميكانيكي","حلاق","خياط","محاسب","سكرتير(ة)","تقني","عامل يومي","أخرى"];
-const FIELDS = ["دواجن","مزارع وفلاحة","بناء","صناعة","تجارة","مطاعم وفنادق","نقل ولوجستيك","خدمات","أخرى"];
+// ───────────── Listes & Config ─────────────
+const REGIONS = ["Morocco","Europe","North America","Middle East","Asia"];
+const CONN_TYPES = ["family","friend","relationship"];
 
 // ───────────── Utilitaires ─────────────
-class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
-const slug = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
-const json = (d, s = 200) => new Response(JSON.stringify(d), { status: s, headers: { "Content-Type": "application/json; charset=utf-8" } });
+class HttpError extends Error { constructor(status, msg){ super(msg); this.status=status; } }
+const json = (d, s=200) => new Response(JSON.stringify(d), { status:s, headers:{"Content-Type":"application/json; charset=utf-8"} });
+const bad = m => { throw new HttpError(400, m); };
 const emailOk = e => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
 const br = env => env.GITHUB_BRANCH || "main";
-const bad = m => { throw new HttpError(400, m); };
-
-function normPhone(v) {
-  let d = String(v || "").replace(/\D/g, "");
-  if (d.startsWith("00")) d = d.slice(2);
-  if (d.startsWith("0")) d = "212" + d.slice(1);
-  if (d.length < 9 || d.length > 15) bad("رقم الهاتف غير صالح");
-  return d;
-}
+const slug = s => String(s).normalize("NFD").replace(/[\u0300-\u036f]/g,"").toLowerCase().replace(/[^a-z0-9]+/g,"-").replace(/^-+|-+$/g,"");
 
 // ───────────── Crypto ─────────────
-const toHex = u => Array.from(u).map(b => b.toString(16).padStart(2, "0")).join("");
-const fromHex = h => Uint8Array.from(h.match(/../g), x => parseInt(x, 16));
-async function hashPw(pw, saltHex) {
+const toHex = u => Array.from(u).map(b=>b.toString(16).padStart(2,"0")).join("");
+const fromHex = h => Uint8Array.from(h.match(/../g), x=>parseInt(x,16));
+async function hashPw(pw, saltHex){
   const salt = saltHex ? fromHex(saltHex) : crypto.getRandomValues(new Uint8Array(16));
   const key = await crypto.subtle.importKey("raw", new TextEncoder().encode(pw), "PBKDF2", false, ["deriveBits"]);
-  const bits = await crypto.subtle.deriveBits({ name: "PBKDF2", hash: "SHA-256", salt, iterations: 100000 }, key, 256);
+  const bits = await crypto.subtle.deriveBits({name:"PBKDF2",hash:"SHA-256",salt,iterations:100000}, key, 256);
   return { salt: toHex(salt), hash: toHex(new Uint8Array(bits)) };
 }
-async function checkPw(pw, rec) {
-  const { hash } = await hashPw(String(pw || ""), rec.salt);
+async function checkPw(pw, rec){
+  const { hash } = await hashPw(String(pw||""), rec.salt);
   let diff = hash.length ^ rec.hash.length;
-  for (let i = 0; i < hash.length; i++) diff |= hash.charCodeAt(i) ^ (rec.hash.charCodeAt(i) || 0);
+  for (let i=0;i<hash.length;i++) diff |= hash.charCodeAt(i) ^ (rec.hash.charCodeAt(i)||0);
   return diff === 0;
 }
 
 // ───────────── GitHub ─────────────
-const b64e = s => { let r = ""; new TextEncoder().encode(s).forEach(x => r += String.fromCharCode(x)); return btoa(r); };
-const b64d = b => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\n/g, "")), c => c.charCodeAt(0)));
-const ghUrl = (env, path) => "https://api.github.com/repos/" + env.GITHUB_OWNER + "/" + env.GITHUB_REPO + "/" + path;
-function gh(env, path, o = {}) {
+const b64e = s => { let r=""; new TextEncoder().encode(s).forEach(x=>r+=String.fromCharCode(x)); return btoa(r); };
+const b64d = b => new TextDecoder().decode(Uint8Array.from(atob(b.replace(/\n/g,"")), c=>c.charCodeAt(0)));
+const ghUrl = (env, path) => "https://api.github.com/repos/"+env.GITHUB_OWNER+"/"+env.GITHUB_REPO+"/"+path;
+function gh(env, path, o={}){
   if (!env.GITHUB_TOKEN) throw new HttpError(500, "GITHUB_TOKEN غير مهيأ");
-  return fetch(ghUrl(env, "contents/" + path.split("/").map(encodeURIComponent).join("/")) + (o.q || ""), {
-    method: o.method || "GET",
-    headers: { Authorization: "Bearer " + env.GITHUB_TOKEN, Accept: o.accept || "application/vnd.github+json", "User-Agent": "searchjobma", "Content-Type": "application/json" },
+  return fetch(ghUrl(env, "contents/"+path.split("/").map(encodeURIComponent).join("/"))+(o.q||""), {
+    method: o.method||"GET",
+    headers:{ Authorization:"Bearer "+env.GITHUB_TOKEN, Accept:o.accept||"application/vnd.github+json", "User-Agent":"socialpulse", "Content-Type":"application/json" },
     body: o.body
   });
 }
-async function ghRead(env, path) {
-  const r = await gh(env, path, { q: "?ref=" + br(env) });
-  if (r.status === 404) return { data: null, sha: null };
-  if (!r.ok) throw new HttpError(502, "GitHub " + r.status);
+async function ghRead(env, path){
+  const r = await gh(env, path, { q:"?ref="+br(env) });
+  if (r.status===404) return { data:null, sha:null };
+  if (!r.ok) throw new HttpError(502, "GitHub "+r.status);
   const j = await r.json();
   return { data: b64d(j.content), sha: j.sha };
 }
-async function ghReadJson(env, path, def) { const { data } = await ghRead(env, path); return data ? JSON.parse(data) : def; }
-async function ghUpdate(env, path, fn, msg) {
-  for (let i = 0; i < 4; i++) {
+async function ghReadJson(env, path, def){ const {data}=await ghRead(env,path); return data?JSON.parse(data):def; }
+async function ghUpdate(env, path, fn, msg){
+  for (let i=0;i<4;i++){
     const { data, sha } = await ghRead(env, path);
-    const next = fn(data ? JSON.parse(data) : null);
-    const body = { message: msg, content: b64e(JSON.stringify(next, null, 1)), branch: br(env) };
+    const next = fn(data?JSON.parse(data):null);
+    const body = { message:msg, content:b64e(JSON.stringify(next,null,1)), branch:br(env) };
     if (sha) body.sha = sha;
-    const r = await gh(env, path, { method: "PUT", body: JSON.stringify(body) });
+    const r = await gh(env, path, { method:"PUT", body:JSON.stringify(body) });
     if (r.ok) return next;
-    if (r.status !== 409 && r.status !== 422) throw new HttpError(502, "GitHub write " + r.status);
-    await new Promise(x => setTimeout(x, 300 * (i + 1)));
+    if (r.status!==409 && r.status!==422) throw new HttpError(502, "GitHub write "+r.status);
+    await new Promise(x=>setTimeout(x, 300*(i+1)));
   }
   throw new HttpError(409, "تعارض في الكتابة، أعد المحاولة");
 }
-async function ghSha(env, path) {
-  const r = await gh(env, path, { q: "?ref=" + br(env) });
+async function ghSha(env, path){
+  const r = await gh(env, path, { q:"?ref="+br(env) });
   return r.ok ? (await r.json()).sha : null;
 }
-async function ghDelete(env, path, msg) {
+async function ghDelete(env, path, msg){
   const sha = await ghSha(env, path);
   if (!sha) return;
-  await gh(env, path, { method: "DELETE", body: JSON.stringify({ message: msg, sha, branch: br(env) }) });
+  await gh(env, path, { method:"DELETE", body:JSON.stringify({message:msg, sha, branch:br(env)}) });
 }
-async function savePhoto(env, id, dataUrl) {
-  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl || "");
-  if (!m || m[1].length > 400000) bad("الصورة غير صالحة (JPEG أقل من 300KB)");
-  const path = "images/users/" + id + ".jpg";
+async function savePhoto(env, id, dataUrl){
+  const m = /^data:image\/jpeg;base64,([A-Za-z0-9+/=]+)$/.exec(dataUrl||"");
+  if (!m || m[1].length>400000) bad("الصورة غير صالحة (JPEG أقل من 300KB)");
+  const path = "images/people/"+id+".jpg";
   const sha = await ghSha(env, path);
-  const body = { message: "photo " + id, content: m[1], branch: br(env) };
+  const body = { message:"photo "+id, content:m[1], branch:br(env) };
   if (sha) body.sha = sha;
-  const w = await gh(env, path, { method: "PUT", body: JSON.stringify(body) });
+  const w = await gh(env, path, { method:"PUT", body:JSON.stringify(body) });
   if (!w.ok) throw new HttpError(502, "فشل رفع الصورة");
 }
-const addLog = (env, cs, e) => ghUpdate(env, "companies/" + cs + "/log.json", a => { a = a || []; a.push({ t: new Date().toISOString(), ...e }); return a.slice(-500); }, "log " + cs);
 
 // ───────────── Sessions ─────────────
-async function newSession(env, p) {
-  const t = crypto.randomUUID() + crypto.randomUUID();
-  await env.AUTH_KV.put("s:" + t, JSON.stringify(p), { expirationTtl: 604800 });
+async function newSession(env, p){
+  const t = crypto.randomUUID()+crypto.randomUUID();
+  await env.AUTH_KV.put("s:"+t, JSON.stringify(p), { expirationTtl: 604800 });
   return t;
 }
-async function getSession(req, env) {
-  const t = (req.headers.get("Authorization") || "").replace("Bearer ", "");
+async function getSession(req, env){
+  const t = (req.headers.get("Authorization")||"").replace("Bearer ","");
   if (!t) return null;
-  const v = await env.AUTH_KV.get("s:" + t);
-  return v ? { ...JSON.parse(v), token: t } : null;
+  const v = await env.AUTH_KV.get("s:"+t);
+  return v ? { ...JSON.parse(v), token:t } : null;
 }
-function need(s, role) { if (!s || s.role !== role) throw new HttpError(401, "يجب تسجيل الدخول"); return s; }
-const kvKey = (role, email) => (role === "company" ? "c:" : "u:") + email;
+function need(s){ if(!s) throw new HttpError(401,"يجب تسجيل الدخول"); return s; }
 
-// ───────────── Utilisateurs ─────────────
-function cleanUser(b) {
-  const name = String(b.name || "").trim();
-  if (name.length < 2 || name.length > 60) bad("الاسم غير صالح");
-  const age = parseInt(b.age);
-  if (!(age >= 16 && age <= 80)) bad("السن يجب أن يكون بين 16 و 80");
-  if (!["homme", "femme"].includes(b.gender)) bad("اختر الجنس");
-  const city = CITIES.find(c => c[0] === b.city);
-  if (!city) bad("المدينة غير صالحة");
-  if (!JOBS.includes(b.job)) bad("المهنة غير صالحة");
-  const whatsapp = normPhone(b.whatsapp), phone = normPhone(b.phone);
+// ───────────── People ─────────────
+function cleanPerson(b, id){
+  const name = String(b.name||"").trim();
+  const handle = String(b.handle||"").trim().replace(/^@/,"");
+  if (name.length<2 || name.length>60) bad("الاسم غير صالح");
+  if (!/^[a-z0-9._]{2,30}$/i.test(handle)) bad("اسم المستخدم غير صالح");
+  const address = String(b.address||"").trim();
+  if (address.length<3 || address.length>200) bad("العنوان غير صالح");
+  const cityCountry = String(b.cityCountry||"").trim();
+  if (!cityCountry) bad("المدينة والدولة مطلوبة");
+  const region = REGIONS.includes(b.region) ? b.region : "Morocco";
   const lat = Number(b.lat), lng = Number(b.lng);
-  if (!(lat > 20 && lat < 37 && lng > -18 && lng < 0)) bad("حدد موقعك على الخريطة");
-  return { name, age, gender: b.gender, city: city[0], job: b.job, whatsapp, phone, lat, lng };
+  if (!(lat>=-90 && lat<=90 && lng>=-180 && lng<=180)) bad("إحداثيات غير صالحة");
+  const note = String(b.note||"").slice(0,140);
+  const bio = String(b.bio||"").slice(0,240);
+  const avatar = String(b.avatar||"").trim();
+  return { id, name, handle, address, cityCountry, region, lat, lng, note, bio, avatar,
+           connections: Array.isArray(b.connections)?b.connections:[] };
 }
 
-async function regUser(env, b) {
-  const email = String(b.email || "").trim().toLowerCase();
-  if (!emailOk(email)) bad("البريد الإلكتروني غير صالح");
-  if (String(b.password || "").length < 6) bad("كلمة السر 6 أحرف على الأقل");
-  if (await env.AUTH_KV.get("u:" + email)) throw new HttpError(409, "هذا البريد مسجل مسبقا");
-  const u = cleanUser(b);
-  u.id = crypto.randomUUID().slice(0, 8);
-  u.email = email;
-  u.createdAt = new Date().toISOString();
-  if (b.photo) { await savePhoto(env, u.id, b.photo); u.pv = Date.now(); }
-  const cs = slug(u.city);
-  await ghUpdate(env, "data/" + cs + "/users.json", a => { a = a || []; a.push(u); return a; }, "add user " + u.id);
-  const { salt, hash } = await hashPw(b.password);
-  await env.AUTH_KV.put("u:" + email, JSON.stringify({ id: u.id, city: cs, salt, hash }));
-  const token = await newSession(env, { role: "user", email, id: u.id });
-  return { ok: true, token, role: "user", id: u.id };
+async function listPeople(env){
+  const arr = await ghReadJson(env, "data/people.json", []);
+  return arr.map(p => ({ ...p, connections: p.connections||[] }));
 }
 
-async function findUser(env, cs, id) {
-  const arr = await ghReadJson(env, "data/" + cs + "/users.json", []);
-  return arr.find(x => x.id === id) || null;
+async function addPerson(env, b){
+  const id = crypto.randomUUID().slice(0,8);
+  let p = cleanPerson(b, id);
+  if (b.photo) { await savePhoto(env, id, b.photo); p.pv = Date.now(); }
+  p.createdAt = new Date().toISOString();
+  await ghUpdate(env, "data/people.json", a => { a=a||[]; a.push(p); return a; }, "add person "+id);
+  return { ok:true, person:p };
 }
 
-async function updUser(env, s, b) {
-  const rec = JSON.parse(await env.AUTH_KV.get("u:" + s.email));
-  const old = await findUser(env, rec.city, s.id);
-  if (!old) throw new HttpError(404, "الحساب غير موجود");
-  const nu = { ...old, ...cleanUser({ ...old, ...b }) };
-  if (b.photo) { await savePhoto(env, old.id, b.photo); nu.pv = Date.now(); }
-  const ncs = slug(nu.city);
-  if (ncs === rec.city) {
-    await ghUpdate(env, "data/" + ncs + "/users.json", a => (a || []).map(x => x.id === nu.id ? nu : x), "update user " + nu.id);
-  } else {
-    await ghUpdate(env, "data/" + rec.city + "/users.json", a => (a || []).filter(x => x.id !== nu.id), "move user " + nu.id);
-    await ghUpdate(env, "data/" + ncs + "/users.json", a => { a = a || []; a.push(nu); return a; }, "move user " + nu.id);
-    rec.city = ncs;
-  }
-  if (b.newPassword) {
-    if (String(b.newPassword).length < 6) bad("كلمة السر 6 أحرف على الأقل");
-    Object.assign(rec, await hashPw(b.newPassword));
-  }
-  await env.AUTH_KV.put("u:" + s.email, JSON.stringify(rec));
-  return { ok: true, user: nu };
+async function updPerson(env, id, b){
+  const arr = await ghReadJson(env, "data/people.json", []);
+  const old = arr.find(x=>x.id===id);
+  if (!old) throw new HttpError(404,"غير موجود");
+  let nu = cleanPerson({ ...old, ...b }, id);
+  if (b.photo) { await savePhoto(env, id, b.photo); nu.pv = Date.now(); }
+  await ghUpdate(env, "data/people.json", a => (a||[]).map(x=>x.id===id?nu:x), "update "+id);
+  return { ok:true, person:nu };
 }
 
-async function delUser(env, s) {
-  const rec = JSON.parse(await env.AUTH_KV.get("u:" + s.email));
-  const old = await findUser(env, rec.city, s.id);
-  await ghUpdate(env, "data/" + rec.city + "/users.json", a => (a || []).filter(x => x.id !== s.id), "delete user " + s.id);
-  if (old && old.pv) await ghDelete(env, "images/users/" + s.id + ".jpg", "delete photo " + s.id);
-  await env.AUTH_KV.delete("u:" + s.email);
-  await env.AUTH_KV.delete("s:" + s.token);
-  return { ok: true };
+async function delPerson(env, id){
+  const arr = await ghReadJson(env, "data/people.json", []);
+  const old = arr.find(x=>x.id===id);
+  await ghUpdate(env, "data/people.json",
+    a => (a||[]).filter(x=>x.id!==id).map(p => ({ ...p, connections:(p.connections||[]).filter(c=>c.target!==id) })),
+    "delete "+id);
+  if (old && old.pv) await ghDelete(env, "images/people/"+id+".jpg", "delete photo "+id);
+  return { ok:true };
 }
 
-// ───────────── Entreprises ─────────────
-async function regCompany(env, b) {
-  const email = String(b.email || "").trim().toLowerCase();
-  const name = String(b.name || "").trim();
-  if (name.length < 2 || name.length > 80) bad("اسم الشركة غير صالح");
-  if (!emailOk(email)) bad("البريد الإلكتروني غير صالح");
-  if (String(b.password || "").length < 6) bad("كلمة السر 6 أحرف على الأقل");
-  if (!FIELDS.includes(b.field)) bad("اختر مجال العمل");
-  const city = CITIES.find(c => c[0] === b.place);
-  if (!city) bad("مكان الشركة غير صالح");
-  const phone = normPhone(b.phone);
-  if (await env.AUTH_KV.get("c:" + email)) throw new HttpError(409, "هذا البريد مسجل مسبقا");
-  let cs = slug(name) || "company", n = 1;
-  while (await env.AUTH_KV.get("cs:" + cs)) cs = slug(name) + "-" + (++n);
-  const info = { slug: cs, name, place: city[0], field: b.field, email, phone, lat: city[1], lng: city[2], createdAt: new Date().toISOString() };
-  await ghUpdate(env, "companies/" + cs + "/info.json", () => info, "add company " + cs);
-  await ghUpdate(env, "companies/" + cs + "/log.json", a => a || [], "init log " + cs);
-  const { salt, hash } = await hashPw(b.password);
-  await env.AUTH_KV.put("c:" + email, JSON.stringify({ slug: cs, salt, hash }));
-  await env.AUTH_KV.put("cs:" + cs, email);
-  const token = await newSession(env, { role: "company", email, id: cs });
-  return { ok: true, token, role: "company", id: cs };
+async function addConn(env, from, to, type){
+  if (!CONN_TYPES.includes(type)) bad("نوع العلاقة غير صالح");
+  if (from===to) bad("لا يمكن الربط بالنفس");
+  const arr = await ghReadJson(env, "data/people.json", []);
+  if (!arr.find(p=>p.id===from) || !arr.find(p=>p.id===to)) throw new HttpError(404,"مستخدم غير موجود");
+  await ghUpdate(env, "data/people.json", a => {
+    a = a||[];
+    const p = a.find(x=>x.id===from);
+    p.connections = (p.connections||[]).filter(c=>c.target!==to);
+    p.connections.push({ target:to, type });
+    return a;
+  }, "conn "+from+"->"+to);
+  return { ok:true };
 }
 
-async function search(env, ctx, s, q) {
-  const c = CITIES.find(x => x[0] === q.city);
-  let dirs;
-  if (c) dirs = [slug(c[0])];
-  else {
-    const r = await gh(env, "data", { q: "?ref=" + br(env) });
-    dirs = r.ok ? (await r.json()).filter(i => i.type === "dir").map(i => i.name).slice(0, 40) : [];
-  }
-  const lists = await Promise.all(dirs.map(d => ghReadJson(env, "data/" + d + "/users.json", []).catch(() => [])));
-  const minA = parseInt(q.minAge), maxA = parseInt(q.maxAge);
-  const users = lists.flat().filter(u =>
-    (!q.gender || u.gender === q.gender) && (!q.job || u.job === q.job) &&
-    (isNaN(minA) || u.age >= minA) && (isNaN(maxA) || u.age <= maxA)
-  ).map(u => ({ id: u.id, name: u.name, age: u.age, gender: u.gender, job: u.job, city: u.city, lat: u.lat, lng: u.lng, pv: u.pv || 0 }));
-  ctx.waitUntil(addLog(env, s.id, { type: "search", q: { city: q.city || "", gender: q.gender || "", minAge: q.minAge || "", maxAge: q.maxAge || "", job: q.job || "" }, count: users.length }).catch(() => {}));
-  return { ok: true, users };
-}
-
-async function viewUser(env, s, b) {
-  const c = CITIES.find(x => x[0] === b.city);
-  if (!c) bad("المدينة غير صالحة");
-  const u = await findUser(env, slug(c[0]), String(b.id || ""));
-  if (!u) throw new HttpError(404, "غير موجود");
-  await addLog(env, s.id, { type: "view", userId: u.id, name: u.name, city: u.city });
-  return { ok: true, user: u };
-}
-
-// ───────────── Annonces ─────────────
-async function addAd(env, s, b) {
-  const title = String(b.title || "").trim(), desc = String(b.desc || "").trim();
-  if (title.length < 3 || title.length > 100) bad("عنوان الإعلان غير صالح");
-  if (desc.length > 600) bad("الوصف طويل جدا");
-  const city = b.city ? (CITIES.find(c => c[0] === b.city) || bad("المدينة غير صالحة"))[0] : "";
-  const info = await ghReadJson(env, "companies/" + s.id + "/info.json", null);
-  if (!info) throw new HttpError(404, "الشركة غير موجودة");
-  const ad = { id: crypto.randomUUID().slice(0, 8), slug: s.id, company: info.name, field: info.field, phone: info.phone, title, desc, city, createdAt: new Date().toISOString() };
-  await ghUpdate(env, "data/ads.json", a => { a = a || []; a.unshift(ad); return a.slice(0, 300); }, "ad " + ad.id);
-  return { ok: true, ad };
+async function delConn(env, from, to){
+  await ghUpdate(env, "data/people.json", a => {
+    a = a||[];
+    const p = a.find(x=>x.id===from);
+    if (p) p.connections = (p.connections||[]).filter(c=>c.target!==to);
+    return a;
+  }, "del conn "+from+"->"+to);
+  return { ok:true };
 }
 
 // ───────────── Auth ─────────────
-async function login(env, b) {
-  const role = b.role === "company" ? "company" : "user";
-  const email = String(b.email || "").trim().toLowerCase();
-  const ak = "a:" + role + email;
-  const att = parseInt((await env.AUTH_KV.get(ak)) || "0");
-  if (att >= 8) throw new HttpError(429, "محاولات كثيرة، حاول بعد 15 دقيقة");
-  const rec = JSON.parse((await env.AUTH_KV.get(kvKey(role, email))) || "null");
-  if (!rec || !(await checkPw(b.password, rec))) {
-    await env.AUTH_KV.put(ak, String(att + 1), { expirationTtl: 900 });
-    throw new HttpError(401, "بيانات الدخول غير صحيحة");
-  }
-  await env.AUTH_KV.delete(ak);
-  const id = role === "company" ? rec.slug : rec.id;
-  return { ok: true, token: await newSession(env, { role, email, id }), role, id };
+async function register(env, b){
+  const email = String(b.email||"").trim().toLowerCase();
+  if (!emailOk(email)) bad("بريد غير صالح");
+  if (String(b.password||"").length<6) bad("كلمة السر 6 أحرف على الأقل");
+  if (await env.AUTH_KV.get("u:"+email)) throw new HttpError(409,"مسجل مسبقا");
+  const { salt, hash } = await hashPw(b.password);
+  await env.AUTH_KV.put("u:"+email, JSON.stringify({ salt, hash }));
+  const token = await newSession(env, { role:"user", email });
+  return { ok:true, token, role:"user", email };
 }
 
-async function resetRequest(env, b) {
-  const role = b.role === "company" ? "company" : "user";
-  const email = String(b.email || "").trim().toLowerCase();
-  if (!env.RESEND_API_KEY) throw new HttpError(500, "خدمة البريد غير مهيأة");
-  if (await env.AUTH_KV.get(kvKey(role, email))) {
-    const code = String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
-    await env.AUTH_KV.put("r:" + role + email, code, { expirationTtl: 600 });
-    await fetch("https://api.resend.com/emails", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + env.RESEND_API_KEY, "Content-Type": "application/json" },
-      body: JSON.stringify({ from: env.MAIL_FROM, to: [email], subject: "SearchJobMA - رمز إعادة تعيين كلمة السر", html: "<p>رمز التحقق:</p><h2>" + code + "</h2><p>صالح لمدة 10 دقائق.</p>" })
-    });
-  }
-  return { ok: true };
-}
-
-async function resetVerify(env, b) {
-  const role = b.role === "company" ? "company" : "user";
-  const email = String(b.email || "").trim().toLowerCase();
-  if (String(b.newPassword || "").length < 6) bad("كلمة السر 6 أحرف على الأقل");
-  const ak = "ra:" + role + email;
-  const att = parseInt((await env.AUTH_KV.get(ak)) || "0");
-  if (att >= 5) throw new HttpError(429, "محاولات كثيرة، اطلب رمزا جديدا");
-  const code = await env.AUTH_KV.get("r:" + role + email);
-  if (!code || code !== String(b.code || "").trim()) {
-    await env.AUTH_KV.put(ak, String(att + 1), { expirationTtl: 600 });
-    throw new HttpError(401, "الرمز غير صحيح أو منتهي");
-  }
-  const rec = JSON.parse(await env.AUTH_KV.get(kvKey(role, email)));
-  Object.assign(rec, await hashPw(b.newPassword));
-  await env.AUTH_KV.put(kvKey(role, email), JSON.stringify(rec));
-  await env.AUTH_KV.delete("r:" + role + email);
-  await env.AUTH_KV.delete(ak);
-  return { ok: true };
+async function login(env, b){
+  const email = String(b.email||"").trim().toLowerCase();
+  const rec = JSON.parse(await env.AUTH_KV.get("u:"+email) || "null");
+  if (!rec || !(await checkPw(b.password, rec))) throw new HttpError(401,"بيانات غير صحيحة");
+  const token = await newSession(env, { role:"user", email });
+  return { ok:true, token, role:"user", email };
 }
 
 // ───────────── Routeur ─────────────
 export default {
-  async fetch(req, env, ctx) {
+  async fetch(req, env, ctx){
     const url = new URL(req.url), p = url.pathname, m = req.method;
     try {
-      if (p === "/" && m === "GET") return new Response(page(), { headers: { "Content-Type": "text/html; charset=utf-8" } });
+      if (p==="/" && m==="GET") return new Response(page(), { headers:{"Content-Type":"text/html; charset=utf-8"} });
 
-      if (p.startsWith("/photo/") && m === "GET") {
-        const id = p.slice(7).replace(/\.jpg$/, "");
-        if (!/^[a-z0-9-]{4,20}$/.test(id)) return new Response("", { status: 404 });
-        const r = await gh(env, "images/users/" + id + ".jpg", { q: "?ref=" + br(env), accept: "application/vnd.github.raw+json" });
-        if (!r.ok) return new Response("", { status: 404 });
-        return new Response(r.body, { headers: { "Content-Type": "image/jpeg", "Cache-Control": "public, max-age=86400" } });
+      if (p.startsWith("/photo/") && m==="GET"){
+        const id = p.slice(7).replace(/\.jpg$/,"");
+        if (!/^[a-z0-9-]{4,20}$/.test(id)) return new Response("",{status:404});
+        const r = await gh(env, "images/people/"+id+".jpg", { q:"?ref="+br(env), accept:"application/vnd.github.raw+json" });
+        if (!r.ok) return new Response("",{status:404});
+        return new Response(r.body, { headers:{ "Content-Type":"image/jpeg", "Cache-Control":"public, max-age=86400" } });
       }
 
-      if (!p.startsWith("/api/")) return new Response("Not found", { status: 404 });
-      const b = ["POST", "PUT", "DELETE"].includes(m) ? await req.json().catch(() => ({})) : {};
+      if (!p.startsWith("/api/")) return new Response("Not found", { status:404 });
+      const b = ["POST","PUT","DELETE"].includes(m) ? await req.json().catch(()=>({})) : {};
       const q = Object.fromEntries(url.searchParams);
-      const r = m + " " + p;
+      const r = m+" "+p;
 
-      if (r === "GET /api/ads") return json({ ok: true, ads: await ghReadJson(env, "data/ads.json", []) });
-
-      if (r === "POST /api/register/user") return json(await regUser(env, b));
-      if (r === "POST /api/register/company") return json(await regCompany(env, b));
-      if (r === "POST /api/login") return json(await login(env, b));
-      if (r === "POST /api/reset/request") return json(await resetRequest(env, b));
-      if (r === "POST /api/reset/verify") return json(await resetVerify(env, b));
-      if (r === "POST /api/logout") { const s = await getSession(req, env); if (s) await env.AUTH_KV.delete("s:" + s.token); return json({ ok: true }); }
+      if (r==="POST /api/register") return json(await register(env, b));
+      if (r==="POST /api/login") return json(await login(env, b));
+      if (r==="POST /api/logout"){ const s=await getSession(req,env); if(s) await env.AUTH_KV.delete("s:"+s.token); return json({ok:true}); }
 
       const s = await getSession(req, env);
 
-      if (r === "GET /api/me") {
-        if (!s) throw new HttpError(401, "يجب تسجيل الدخول");
-        if (s.role === "company") return json({ ok: true, role: "company", company: await ghReadJson(env, "companies/" + s.id + "/info.json", null) });
-        const rec = JSON.parse(await env.AUTH_KV.get("u:" + s.email) || "null");
-        if (!rec) throw new HttpError(401, "الحساب غير موجود");
-        return json({ ok: true, role: "user", user: await findUser(env, rec.city, s.id) });
-      }
-      if (r === "PUT /api/user") return json(await updUser(env, need(s, "user"), b));
-      if (r === "DELETE /api/user") return json(await delUser(env, need(s, "user")));
-
-      if (r === "GET /api/search") return json(await search(env, ctx, need(s, "company"), q));
-      if (r === "POST /api/company/view") return json(await viewUser(env, need(s, "company"), b));
-      if (r === "GET /api/company/log") return json({ ok: true, log: (await ghReadJson(env, "companies/" + need(s, "company").id + "/log.json", [])).reverse() });
-
-      if (r === "POST /api/ads") return json(await addAd(env, need(s, "company"), b));
-      if (r === "DELETE /api/ads") {
-        need(s, "company");
-        await ghUpdate(env, "data/ads.json", a => (a || []).filter(x => !(x.id === b.id && x.slug === s.id)), "delete ad " + b.id);
-        return json({ ok: true });
+      if (r==="GET /api/me"){
+        need(s);
+        return json({ ok:true, email:s.email });
       }
 
-      if (r === "POST /api/workflow/run") {
-        need(s, "company");
-        if (!env.WORKFLOW_FILE) throw new HttpError(400, "WORKFLOW_FILE غير مهيأ");
-        const w = await fetch(ghUrl(env, "actions/workflows/" + encodeURIComponent(env.WORKFLOW_FILE) + "/dispatches"), {
-          method: "POST",
-          headers: { Authorization: "Bearer " + env.GITHUB_TOKEN, Accept: "application/vnd.github+json", "User-Agent": "searchjobma", "Content-Type": "application/json" },
-          body: JSON.stringify({ ref: br(env) })
-        });
-        if (w.status !== 204) throw new HttpError(502, "فشل تشغيل Workflow (" + w.status + ")");
-        ctx.waitUntil(addLog(env, s.id, { type: "workflow", file: env.WORKFLOW_FILE }).catch(() => {}));
-        return json({ ok: true });
-      }
+      if (r==="GET /api/people") return json({ ok:true, people: await listPeople(env) });
+      if (r==="POST /api/people"){ need(s); return json(await addPerson(env, b)); }
+      if (m==="PUT" && p.startsWith("/api/people/")){ need(s); return json(await updPerson(env, p.slice(12), b)); }
+      if (m==="DELETE" && p.startsWith("/api/people/")){ need(s); return json(await delPerson(env, p.slice(12))); }
 
-      return json({ ok: false, error: "Not found" }, 404);
-    } catch (e) {
-      return json({ ok: false, error: e.message || String(e) }, e.status || 500);
+      if (r==="POST /api/connections"){ need(s); return json(await addConn(env, b.from, b.to, b.type)); }
+      if (r==="DELETE /api/connections"){ need(s); return json(await delConn(env, b.from, b.to)); }
+
+      return json({ ok:false, error:"Not found" }, 404);
+    } catch(e){
+      return json({ ok:false, error:e.message||String(e) }, e.status||500);
     }
   }
 };
 
 // ───────────── Frontend (SPA) ─────────────
-const page = () => TPL.replace("__CITIES__", JSON.stringify(CITIES)).replace("__JOBS__", JSON.stringify(JOBS)).replace("__FIELDS__", JSON.stringify(FIELDS));
+const page = () => TPL.replace("__REGIONS__", JSON.stringify(REGIONS)).replace("__CONNTYPES__", JSON.stringify(CONN_TYPES));
 
 const TPL = String.raw`<!DOCTYPE html>
-<html lang="ar" dir="rtl"><head>
+<html lang="en" class="dark">
+<head>
 <meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>SearchJobMA — خدمة</title>
+<title>SocialPulse — Live Social Map</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
+<script src="https://cdn.tailwindcss.com"></script>
+<script>tailwind.config={darkMode:'class',theme:{extend:{fontFamily:{sans:['Inter','sans-serif']}}}}</script>
 <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
 <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script src="https://unpkg.com/lucide@latest"></script>
 <style>
-:root{--bg:#0b0e14;--bg2:#131a22;--card:#1a232e;--bd:#2a3645;--t:#e8edf5;--t2:#8899b0;--b:#4f8cff;--p:#8b6bff;--g:#2ecc71;--r:#e74c3c}
-*{box-sizing:border-box;margin:0;padding:0}
-body{font-family:system-ui,'Segoe UI',Tahoma,sans-serif;background:var(--bg);color:var(--t);font-size:14px;line-height:1.5}
-header{display:flex;align-items:center;justify-content:space-between;padding:12px 20px;background:var(--bg2);border-bottom:1px solid var(--bd);position:sticky;top:0;z-index:1000;flex-wrap:wrap;gap:8px}
-.brand{font-weight:800;font-size:18px;background:linear-gradient(135deg,var(--b),var(--p));-webkit-background-clip:text;background-clip:text;color:transparent;text-decoration:none}
-nav{display:flex;gap:6px;flex-wrap:wrap}
-a.btn,button.btn,nav a{display:inline-flex;align-items:center;gap:6px;padding:8px 14px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--t);cursor:pointer;font:inherit;font-weight:600;text-decoration:none}
-.btn:hover,nav a:hover{border-color:var(--b);color:var(--b)}
-.btn.pri{background:var(--b);border-color:var(--b);color:#fff}.btn.red{color:var(--r);border-color:rgba(231,76,60,.4)}.btn.wa{background:#25d366;border-color:#25d366;color:#fff}
-.wrap{max-width:1100px;margin:0 auto;padding:20px}
-h2{margin-bottom:14px}h3{margin-bottom:6px}
-.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:14px}
-.card{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:8px}
-.mut{color:var(--t2);font-size:12px}
-.form{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:12px;background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:18px}
-.form .full{grid-column:1/-1}
-label{display:flex;flex-direction:column;gap:5px;color:var(--t2);font-size:12px;font-weight:600}
-input,select,textarea{background:var(--bg);border:1px solid var(--bd);border-radius:8px;padding:9px 11px;color:var(--t);font:inherit;width:100%}
-input:focus,select:focus,textarea:focus{outline:none;border-color:var(--b)}
-.row{display:flex;gap:8px;flex-wrap:wrap;align-items:flex-end;margin-bottom:12px}.row>*{flex:1;min-width:110px}.row .btn{flex:none}
-.between{justify-content:space-between;align-items:center}.between>*{flex:none}
-.map{height:480px;border-radius:12px;border:1px solid var(--bd);direction:ltr}.map.sm{height:280px}
-.prev{width:90px;height:90px;border-radius:50%;object-fit:cover;background:var(--bg);border:2px solid var(--bd)}
-.tabs{display:flex;gap:6px;margin-bottom:12px}.tabs button{padding:8px 16px;border-radius:8px;border:1px solid var(--bd);background:var(--card);color:var(--t2);cursor:pointer;font:inherit;font-weight:600}.tabs button.on{background:var(--b);border-color:var(--b);color:#fff}
-.pin{width:44px;height:44px;border-radius:50%;border:3px solid var(--b);background:var(--card);overflow:hidden;display:flex;align-items:center;justify-content:center;font-size:20px;box-shadow:0 2px 8px rgba(0,0,0,.5)}.pin img{width:100%;height:100%;object-fit:cover}
-#side{position:fixed;top:0;bottom:0;left:0;width:340px;max-width:92vw;background:var(--bg2);border-right:1px solid var(--bd);z-index:2000;padding:20px;overflow-y:auto;transform:translateX(-105%);transition:transform .25s;display:flex;flex-direction:column;gap:10px}
-#side.open{transform:none}#side .big{width:140px;height:140px;border-radius:50%;object-fit:cover;align-self:center;border:3px solid var(--b);background:var(--bg)}
-#side .x{align-self:flex-start}
-table{width:100%;border-collapse:collapse}th,td{padding:8px 10px;border-bottom:1px solid var(--bd);text-align:right}th{color:var(--t2);font-size:12px}
-#toast{position:fixed;bottom:20px;left:50%;transform:translateX(-50%) translateY(80px);background:var(--g);color:#fff;padding:10px 20px;border-radius:10px;font-weight:600;transition:transform .25s;z-index:3000}#toast.show{transform:translateX(-50%)}#toast.err{background:var(--r)}
-.hide{display:none}
-</style></head><body>
-<header><a class="brand" href="#/home">💼 SearchJobMA</a><nav id="nav"></nav></header>
-<main id="app"></main>
-<aside id="side"></aside>
-<div id="toast"></div>
+::-webkit-scrollbar{width:5px;height:5px}::-webkit-scrollbar-thumb{background:rgba(148,163,184,.3);border-radius:9999px}
+.ig-gradient{background:linear-gradient(45deg,#f09433 0%,#e6683c 25%,#dc2743 50%,#cc2366 75%,#bc1888 100%)}
+.ig-ring{background:linear-gradient(45deg,#f09433 0%,#e6683c 25%,#dc2743 50%,#cc2366 75%,#bc1888 100%);padding:2.5px}
+.ig-ring-thick{background:linear-gradient(45deg,#f09433 0%,#e6683c 25%,#dc2743 50%,#cc2366 75%,#bc1888 100%);padding:3.5px}
+.leaflet-container{font-family:'Inter',sans-serif!important;background:#090d16!important}
+.ig-marker-wrapper{position:relative;display:flex;flex-direction:column;align-items:center;transition:transform .25s cubic-bezier(.34,1.56,.64,1);cursor:pointer}
+.ig-marker-wrapper:hover{transform:scale(1.12) translateY(-4px);z-index:9999!important}
+.ig-note-bubble{position:relative;background:rgba(23,28,41,.94);color:#fff;border:1px solid rgba(255,255,255,.15);backdrop-filter:blur(10px);padding:3px 8px;border-radius:12px;font-size:10px;font-weight:500;white-space:nowrap;max-width:140px;overflow:hidden;text-overflow:ellipsis;box-shadow:0 6px 16px rgba(0,0,0,.35);margin-bottom:4px;animation:floatNote 3s ease-in-out infinite}
+.ig-note-bubble::after{content:'';position:absolute;bottom:-4px;left:50%;width:6px;height:6px;background:inherit;border-right:inherit;border-bottom:inherit;transform:translateX(-50%) rotate(45deg)}
+@keyframes floatNote{0%,100%{transform:translateY(0)}50%{transform:translateY(-2.5px)}}
+.glass-panel{background:rgba(15,23,42,.85);backdrop-filter:blur(18px);-webkit-backdrop-filter:blur(18px);border:1px solid rgba(255,255,255,.1)}
+.light .glass-panel{background:rgba(255,255,255,.9);border:1px solid rgba(15,23,42,.08)}
+.hide{display:none!important}
+</style>
+</head>
+<body class="bg-slate-950 text-slate-100 antialiased selection:bg-pink-500 selection:text-white">
+
+<!-- AUTH SCREEN -->
+<div id="authScreen" class="fixed inset-0 z-50 bg-slate-950 flex items-center justify-center p-4 overflow-y-auto">
+  <div class="fixed top-[-10%] left-[-10%] w-96 h-96 rounded-full bg-pink-600/20 blur-[120px] pointer-events-none"></div>
+  <div class="fixed bottom-[-10%] right-[-10%] w-96 h-96 rounded-full bg-amber-500/20 blur-[120px] pointer-events-none"></div>
+  <div class="w-full max-w-md glass-panel rounded-3xl shadow-2xl p-6 sm:p-8 border border-slate-800 relative z-10">
+    <div class="flex flex-col items-center text-center mb-6">
+      <div class="w-14 h-14 rounded-2xl ig-ring-thick shadow-xl mb-3">
+        <div class="w-full h-full bg-slate-950 rounded-[13px] flex items-center justify-center"><i data-lucide="radar" class="w-7 h-7 text-pink-500"></i></div>
+      </div>
+      <h1 class="text-2xl font-extrabold tracking-tight text-white">SocialPulse</h1>
+      <p class="text-xs text-slate-400 mt-1">Instagram-Style Live Social Map</p>
+    </div>
+    <div class="grid grid-cols-2 gap-1 p-1 rounded-2xl bg-slate-900/90 border border-slate-800 mb-6 text-xs font-semibold">
+      <button id="tabLoginBtn" onclick="switchAuthTab('login')" class="py-2 rounded-xl bg-slate-800 text-white shadow transition">Sign In</button>
+      <button id="tabRegisterBtn" onclick="switchAuthTab('register')" class="py-2 rounded-xl text-slate-400 hover:text-white transition">Create Account</button>
+    </div>
+    <form id="loginForm" onsubmit="handleLogin(event)" class="space-y-4">
+      <div><label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">Email</label>
+        <div class="relative"><i data-lucide="at-sign" class="w-4 h-4 text-slate-500 absolute left-3.5 top-3"></i>
+          <input type="email" id="loginEmail" required placeholder="you@example.com" class="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-pink-500 transition">
+        </div></div>
+      <div><label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1.5">Password</label>
+        <div class="relative"><i data-lucide="lock" class="w-4 h-4 text-slate-500 absolute left-3.5 top-3"></i>
+          <input type="password" id="loginPassword" required placeholder="••••••••" class="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-pink-500 transition">
+        </div></div>
+      <button type="submit" class="w-full py-3 rounded-xl ig-gradient text-white font-bold text-sm shadow-lg hover:opacity-95 transition flex items-center justify-center gap-2">
+        <span>Sign In to SocialMap</span><i data-lucide="arrow-right" class="w-4 h-4"></i>
+      </button>
+      <div class="pt-2"><button type="button" onclick="quickDemo()" class="w-full py-2.5 rounded-xl bg-slate-800/80 hover:bg-slate-800 border border-slate-700 text-xs font-semibold text-slate-200 flex items-center justify-center gap-2 transition">
+        <i data-lucide="sparkles" class="w-4 h-4 text-amber-400"></i><span>Demo Account</span>
+      </button></div>
+    </form>
+    <form id="registerForm" onsubmit="handleRegister(event)" class="hidden space-y-3.5">
+      <div><label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Full Name</label>
+        <input type="text" id="regFullName" required placeholder="Sara Alami" class="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-pink-500"></div>
+      <div><label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Email</label>
+        <input type="email" id="regEmail" required placeholder="sara@example.com" class="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-pink-500"></div>
+      <div><label class="block text-[11px] font-semibold uppercase tracking-wider text-slate-400 mb-1">Password</label>
+        <input type="password" id="regPassword" required placeholder="••••••" class="w-full bg-slate-900/90 border border-slate-700/80 rounded-xl px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-pink-500"></div>
+      <button type="submit" class="w-full py-3 rounded-xl ig-gradient text-white font-bold text-sm shadow-lg hover:opacity-95 transition">Register & Enter Map</button>
+    </form>
+  </div>
+</div>
+
+<!-- APP SHELL -->
+<div id="appShell" class="hidden min-h-screen flex flex-col">
+  <nav class="fixed top-0 left-0 right-0 z-40 glass-panel border-b border-slate-800/90 px-3 sm:px-5 py-2.5">
+    <div class="max-w-7xl mx-auto flex items-center justify-between gap-2">
+      <div class="flex items-center gap-2.5">
+        <button onclick="switchPage('map')" class="flex items-center gap-2 text-left">
+          <div class="w-9 h-9 rounded-xl ig-ring shadow"><div class="w-full h-full bg-slate-950 rounded-[9px] flex items-center justify-center"><i data-lucide="radar" class="w-4 h-4 text-pink-500"></i></div></div>
+          <div class="hidden sm:block"><div class="text-sm font-extrabold text-white leading-none">SocialPulse</div><div class="text-[10px] text-slate-400 mt-0.5">Live Social Map</div></div>
+        </button>
+        <div class="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-slate-900/90 border border-slate-800">
+          <span class="relative flex h-2 w-2"><span class="animate-ping absolute inline-flex h-full w-full rounded-full bg-emerald-400 opacity-75"></span><span class="relative inline-flex rounded-full h-2 w-2 bg-emerald-500"></span></span>
+          <span id="navDbCount" class="text-xs font-bold text-white">0 People</span>
+        </div>
+      </div>
+      <div class="flex items-center gap-1 bg-slate-900/95 p-1 rounded-2xl border border-slate-800">
+        <button onclick="switchPage('map')" data-nav="map" class="nav-tab px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"><i data-lucide="map" class="w-3.5 h-3.5"></i><span>Map</span></button>
+        <button onclick="switchPage('search')" data-nav="search" class="nav-tab px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"><i data-lucide="search" class="w-3.5 h-3.5"></i><span>Search</span></button>
+        <button onclick="switchPage('add')" data-nav="add" class="nav-tab px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"><i data-lucide="user-plus" class="w-3.5 h-3.5"></i><span>Add</span></button>
+        <button onclick="switchPage('manage')" data-nav="manage" class="nav-tab px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition"><i data-lucide="sliders-horizontal" class="w-3.5 h-3.5"></i><span>Manage</span></button>
+      </div>
+      <div class="flex items-center gap-2">
+        <button onclick="toggleTheme()" class="p-2 rounded-xl bg-slate-900 border border-slate-800 text-slate-300 hover:text-pink-500 transition"><i id="themeIcon" data-lucide="sun" class="w-4 h-4"></i></button>
+        <div class="flex items-center gap-2 pl-2 border-l border-slate-800">
+          <span id="currentUserEmail" class="text-xs font-semibold text-slate-200 hidden lg:inline max-w-[140px] truncate"></span>
+          <button onclick="handleLogout()" class="px-2.5 py-1.5 rounded-xl bg-rose-500/15 hover:bg-rose-500 text-rose-500 hover:text-white text-xs font-semibold flex items-center gap-1 transition"><i data-lucide="log-out" class="w-3.5 h-3.5"></i><span class="hidden sm:inline">Logout</span></button>
+        </div>
+      </div>
+    </div>
+  </nav>
+
+  <!-- PAGE: MAP -->
+  <main id="page-map" class="page-section relative flex-1 w-full h-screen pt-14 overflow-hidden">
+    <div id="mainMap" class="w-full h-full z-0"></div>
+    <div class="fixed top-16 left-3 right-3 sm:left-4 sm:right-auto sm:w-[430px] z-20 flex flex-col gap-2 pointer-events-none">
+      <div class="pointer-events-auto glass-panel rounded-2xl shadow-2xl px-3.5 py-2 flex items-center border border-slate-700/80">
+        <i data-lucide="search" class="w-4 h-4 text-pink-500 mr-2.5 shrink-0"></i>
+        <input type="text" id="mapQuickSearch" placeholder="Jump to person, city..." autocomplete="off" class="w-full bg-transparent text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none">
+        <button onclick="resetMainMapView()" class="ml-2 px-2.5 py-1 rounded-lg bg-slate-800 text-[11px] font-semibold text-slate-300 hover:text-pink-500 shrink-0">World</button>
+      </div>
+      <div id="mapQuickDropdown" class="hidden pointer-events-auto glass-panel rounded-2xl shadow-2xl max-h-64 overflow-y-auto border border-slate-700/80"></div>
+    </div>
+    <div id="networkLegendBanner" class="hidden fixed bottom-5 left-1/2 -translate-x-1/2 z-20 w-[92%] sm:w-auto">
+      <div class="glass-panel px-4 py-2.5 rounded-2xl shadow-2xl flex flex-wrap items-center justify-center gap-3 sm:gap-5 border border-pink-500/40">
+        <div class="flex items-center gap-2 text-xs font-bold text-white"><span class="w-2 h-2 rounded-full bg-pink-500 animate-ping"></span><span id="legendFocusName">Network View</span></div>
+        <div class="flex items-center gap-3 text-[11px] font-semibold">
+          <span class="flex items-center gap-1.5 text-amber-400"><span class="w-3 h-1 rounded-full bg-amber-400"></span> Family</span>
+          <span class="flex items-center gap-1.5 text-sky-400"><span class="w-3 h-1 rounded-full bg-sky-400"></span> Friends</span>
+          <span class="flex items-center gap-1.5 text-rose-500"><span class="w-3 h-1 rounded-full bg-rose-500"></span> Love</span>
+        </div>
+        <button onclick="closeProfilePopup()" class="text-[11px] bg-slate-800 hover:bg-slate-700 text-white px-2.5 py-1 rounded-lg transition">Clear Lines</button>
+      </div>
+    </div>
+    <aside id="profilePopup" class="hidden fixed z-30 bottom-0 sm:bottom-auto sm:top-16 right-0 sm:right-4 w-full sm:w-[400px] max-h-[82vh] sm:max-h-[calc(100vh-5rem)] glass-panel rounded-t-3xl sm:rounded-3xl shadow-2xl flex flex-col overflow-hidden border border-slate-700/80">
+      <div class="px-5 pt-4 pb-3 border-b border-slate-800 flex items-center justify-between shrink-0">
+        <span id="popupRegionBadge" class="text-[11px] font-bold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-pink-500/15 text-pink-500 border border-pink-500/20">Region</span>
+        <div class="flex items-center gap-1.5">
+          <button onclick="editCurrentPopupUser()" class="p-1.5 rounded-full bg-slate-800 hover:bg-amber-500 hover:text-white text-slate-300 transition"><i data-lucide="pencil" class="w-3.5 h-3.5"></i></button>
+          <button onclick="closeProfilePopup()" class="p-1.5 rounded-full bg-slate-800 hover:bg-rose-500 hover:text-white text-slate-300 transition"><i data-lucide="x" class="w-4 h-4"></i></button>
+        </div>
+      </div>
+      <div class="overflow-y-auto p-5 space-y-4 flex-1">
+        <div class="flex items-start gap-3.5">
+          <div class="relative shrink-0"><div class="w-20 h-20 rounded-full ig-ring-thick shadow-lg"><img id="popupAvatar" src="" alt="" class="w-full h-full object-cover rounded-full border-2 border-slate-950" onerror="this.src='https://placehold.co/150x150/1e293b/ffffff?text=User'"></div><span class="absolute bottom-1 right-1 w-4 h-4 rounded-full bg-emerald-500 border-2 border-slate-950"></span></div>
+          <div class="flex-1 min-w-0">
+            <h2 id="popupName" class="text-lg font-extrabold text-white truncate">Name</h2>
+            <p id="popupHandle" class="text-xs font-semibold text-pink-500">@handle</p>
+            <div class="mt-2 flex items-start gap-1.5 text-xs text-slate-300 bg-slate-800/80 px-2.5 py-1.5 rounded-xl"><i data-lucide="map-pin" class="w-3.5 h-3.5 text-rose-500 shrink-0 mt-0.5"></i><span id="popupAddress" class="leading-snug font-medium"></span></div>
+          </div>
+        </div>
+        <div class="bg-gradient-to-r from-pink-500/10 via-purple-500/10 to-amber-500/10 border border-pink-500/20 rounded-2xl p-3">
+          <div class="text-[10px] font-bold uppercase tracking-wider text-pink-500 mb-0.5">Live Map Note</div>
+          <p id="popupNote" class="text-sm font-semibold text-white italic">"Note"</p>
+          <p id="popupBio" class="text-xs text-slate-400 mt-1"></p>
+        </div>
+        <div class="grid grid-cols-2 gap-2">
+          <button onclick="fitNetworkBounds()" class="py-2 px-3 rounded-xl ig-gradient text-white text-xs font-bold shadow flex items-center justify-center gap-1.5"><i data-lucide="share-2" class="w-3.5 h-3.5"></i><span>Fit All</span></button>
+          <button onclick="zoomToSelectedPin()" class="py-2 px-3 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-semibold flex items-center justify-center gap-1.5"><i data-lucide="crosshair" class="w-3.5 h-3.5 text-pink-500"></i><span>Center</span></button>
+        </div>
+        <div>
+          <h3 class="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2.5">Network Connections (<span id="popupConnCount">0</span>)</h3>
+          <div class="grid grid-cols-4 gap-1 p-1 rounded-xl bg-slate-900 mb-3 text-[11px] font-semibold">
+            <button onclick="setPopupConnFilter('all')" data-pfilter="all" class="pfilter-btn py-1.5 rounded-lg bg-slate-800 text-white shadow-sm">All</button>
+            <button onclick="setPopupConnFilter('family')" data-pfilter="family" class="pfilter-btn py-1.5 rounded-lg text-slate-400">Family</button>
+            <button onclick="setPopupConnFilter('friend')" data-pfilter="friend" class="pfilter-btn py-1.5 rounded-lg text-slate-400">Friends</button>
+            <button onclick="setPopupConnFilter('relationship')" data-pfilter="relationship" class="pfilter-btn py-1.5 rounded-lg text-slate-400">Love</button>
+          </div>
+          <div id="popupConnectionsList" class="space-y-2"></div>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- PAGE: SEARCH -->
+  <section id="page-search" class="page-section hidden flex-1 pt-20 pb-12 px-4 max-w-7xl w-full mx-auto">
+    <div class="mb-6"><span class="text-xs font-bold uppercase tracking-wider text-pink-500">Global Directory</span>
+      <h2 class="text-2xl sm:text-3xl font-extrabold text-white mt-0.5">Search People & Places</h2>
+      <p class="text-xs text-slate-400 mt-1">Click any card to jump to their pin on the map.</p>
+      <div class="text-xs font-bold px-3.5 py-2 rounded-2xl bg-pink-500/10 text-pink-500 border border-pink-500/20 self-start inline-block mt-2">Total: <span id="searchPageTotalCount">0</span></div>
+    </div>
+    <div class="glass-panel rounded-3xl p-4 sm:p-5 mb-6 shadow-xl">
+      <div class="flex flex-col sm:flex-row gap-3">
+        <div class="relative flex-1"><i data-lucide="search" class="w-5 h-5 text-pink-500 absolute left-4 top-3.5"></i>
+          <input type="text" id="directorySearchInput" oninput="renderDirectoryPage()" placeholder="Search name, @handle, address..." class="w-full bg-slate-900/90 border border-slate-700 rounded-2xl pl-12 pr-4 py-3 text-sm text-white placeholder-slate-400 focus:outline-none focus:border-pink-500"></div>
+        <select id="directoryRegionFilter" onchange="renderDirectoryPage()" class="bg-slate-900/90 border border-slate-700 rounded-2xl px-4 py-3 text-sm text-slate-200 focus:outline-none focus:border-pink-500">
+          <option value="all">All Regions</option></select>
+      </div>
+    </div>
+    <div id="directoryCardsGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4"></div>
+  </section>
+
+  <!-- PAGE: ADD -->
+  <section id="page-add" class="page-section hidden flex-1 pt-20 pb-12 px-4 max-w-7xl w-full mx-auto">
+    <div class="mb-6"><span class="text-xs font-bold uppercase tracking-wider text-pink-500">Create Profile</span>
+      <h2 class="text-2xl sm:text-3xl font-extrabold text-white mt-0.5">Add New Person</h2></div>
+    <form onsubmit="handleAddNewPerson(event)" class="grid grid-cols-1 lg:grid-cols-12 gap-6">
+      <div class="lg:col-span-7 space-y-5">
+        <div class="glass-panel rounded-3xl p-5 sm:p-6 shadow-xl space-y-4">
+          <h3 class="text-sm font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2"><i data-lucide="user" class="w-4 h-4 text-pink-500"></i> 1. Identity</h3>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">Full Name *</label>
+              <input type="text" id="addName" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">Username (@handle) *</label>
+              <input type="text" id="addHandle" required placeholder="@omar.ben" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+          </div>
+          <div><label class="block text-xs font-semibold text-slate-400 mb-1">Profile Picture URL</label>
+            <input type="url" id="addAvatarUrl" value="https://images.unsplash.com/photo-1507003211169-0a1dd7228f2d?w=200&h=200&fit=crop&crop=faces" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">Full Address *</label>
+              <input type="text" id="addAddress" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">City & Country *</label>
+              <input type="text" id="addCityCountry" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+          </div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">Region</label>
+              <select id="addMacroRegion" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></select></div>
+            <div><label class="block text-xs font-semibold text-slate-400 mb-1">Live Map Note</label>
+              <input type="text" id="addNote" value="New on SocialMap 📍" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+          </div>
+          <div><label class="block text-xs font-semibold text-slate-400 mb-1">Short Bio</label>
+            <input type="text" id="addBio" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm text-white focus:outline-none focus:border-pink-500"></div>
+        </div>
+      </div>
+      <div class="lg:col-span-5 flex flex-col gap-5">
+        <div class="glass-panel rounded-3xl p-5 shadow-xl flex-1 flex flex-col">
+          <h3 class="text-sm font-bold uppercase tracking-wider text-slate-400 flex items-center gap-2 mb-3"><i data-lucide="map-pin" class="w-4 h-4 text-rose-500"></i> 2. Pin Location</h3>
+          <div id="addPickerMap" class="w-full h-72 sm:h-80 rounded-2xl overflow-hidden border border-slate-700 z-10"></div>
+          <div class="grid grid-cols-2 gap-3 mt-3">
+            <div><label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Latitude</label>
+              <input type="number" step="any" id="addLat" required value="33.9981" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white"></div>
+            <div><label class="block text-[10px] font-bold uppercase text-slate-400 mb-1">Longitude</label>
+              <input type="number" step="any" id="addLng" required value="-6.8498" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-xs font-mono text-white"></div>
+          </div>
+          <button type="submit" class="mt-5 w-full py-3.5 rounded-2xl ig-gradient text-white font-bold text-sm shadow-xl hover:opacity-95 transition flex items-center justify-center gap-2"><i data-lucide="check-circle-2" class="w-4 h-4"></i><span>Save Person</span></button>
+        </div>
+      </div>
+    </form>
+  </section>
+
+  <!-- PAGE: MANAGE -->
+  <section id="page-manage" class="page-section hidden flex-1 pt-20 pb-12 px-4 max-w-7xl w-full mx-auto">
+    <div class="mb-6"><span class="text-xs font-bold uppercase tracking-wider text-pink-500">Administration</span>
+      <h2 class="text-2xl sm:text-3xl font-extrabold text-white mt-0.5">Edit & Delete People</h2></div>
+    <div class="glass-panel rounded-3xl overflow-hidden shadow-xl border border-slate-800">
+      <div class="overflow-x-auto"><table class="w-full text-left border-collapse">
+        <thead><tr class="border-b border-slate-800 text-[11px] font-bold uppercase tracking-wider text-slate-400 bg-slate-900/50">
+          <th class="py-3.5 px-4">Person</th><th class="py-3.5 px-4">Address & Region</th><th class="py-3.5 px-4">Coordinates</th><th class="py-3.5 px-4 text-right">Actions</th>
+        </tr></thead>
+        <tbody id="manageUsersTableBody" class="divide-y divide-slate-800/80 text-xs"></tbody>
+      </table></div>
+    </div>
+  </section>
+</div>
+
+<!-- EDIT USER MODAL -->
+<div id="editUserModal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4 overflow-y-auto">
+  <div class="glass-panel w-full max-w-2xl rounded-3xl shadow-2xl border border-slate-700 overflow-hidden my-8">
+    <div class="px-6 py-4 border-b border-slate-800 flex items-center justify-between">
+      <h3 class="text-base font-bold text-white flex items-center gap-2"><i data-lucide="user-cog" class="w-5 h-5 text-pink-500"></i> Edit Person</h3>
+      <button onclick="closeEditModal()" class="p-1.5 rounded-full bg-slate-800 hover:bg-rose-500 text-slate-300 hover:text-white transition"><i data-lucide="x" class="w-4 h-4"></i></button>
+    </div>
+    <form onsubmit="handleSaveEditedUser(event)" class="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
+      <input type="hidden" id="editUserId">
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Full Name</label>
+          <input type="text" id="editName" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Username</label>
+          <input type="text" id="editHandle" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+      </div>
+      <div><label class="block text-xs font-semibold text-slate-400 mb-1">Avatar URL</label>
+        <input type="url" id="editAvatar" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+      <div class="grid grid-cols-1 sm:grid-cols-2 gap-4">
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Address</label>
+          <input type="text" id="editAddress" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">City & Country</label>
+          <input type="text" id="editCityCountry" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+      </div>
+      <div class="grid grid-cols-3 gap-3">
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Region</label>
+          <select id="editMacroRegion" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white"></select></div>
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Lat</label>
+          <input type="number" step="any" id="editLat" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white font-mono"></div>
+        <div><label class="block text-xs font-semibold text-slate-400 mb-1">Lng</label>
+          <input type="number" step="any" id="editLng" required class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3 py-2 text-sm text-white font-mono"></div>
+      </div>
+      <div><label class="block text-xs font-semibold text-slate-400 mb-1">Note</label>
+        <input type="text" id="editNote" class="w-full bg-slate-900 border border-slate-700 rounded-xl px-3.5 py-2 text-sm text-white"></div>
+      <div class="pt-4 flex justify-end gap-2">
+        <button type="button" onclick="closeEditModal()" class="px-4 py-2.5 rounded-xl bg-slate-800 text-xs font-semibold text-slate-300">Cancel</button>
+        <button type="submit" class="px-5 py-2.5 rounded-xl ig-gradient text-white text-xs font-bold shadow-lg">Save Changes</button>
+      </div>
+    </form>
+  </div>
+</div>
+
+<!-- DELETE CONFIRM MODAL -->
+<div id="deleteConfirmModal" class="hidden fixed inset-0 z-50 bg-slate-950/80 backdrop-blur-md flex items-center justify-center p-4">
+  <div class="glass-panel w-full max-w-sm rounded-3xl p-6 border border-rose-500/30 shadow-2xl text-center">
+    <div class="w-12 h-12 rounded-2xl bg-rose-500/15 text-rose-500 flex items-center justify-center mx-auto mb-3"><i data-lucide="trash-2" class="w-6 h-6"></i></div>
+    <h3 class="text-base font-bold text-white">Delete Person?</h3>
+    <p id="deleteConfirmText" class="text-xs text-slate-400 mt-1.5">This will remove the person and all their connections.</p>
+    <div class="grid grid-cols-2 gap-2.5 mt-5">
+      <button onclick="closeDeleteModal()" class="py-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-xs font-semibold text-slate-200">Cancel</button>
+      <button id="confirmDeleteBtn" class="py-2.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-xs font-bold text-white shadow">Yes, Delete</button>
+    </div>
+  </div>
+</div>
+
+<!-- TOAST -->
+<div id="toast" class="fixed bottom-6 right-6 z-50 pointer-events-none opacity-0 transition-opacity duration-300">
+  <div class="glass-panel px-4 py-2.5 rounded-2xl shadow-2xl text-xs font-semibold text-white bg-slate-900/95 border border-pink-500/40 flex items-center gap-2">
+    <i data-lucide="sparkles" class="w-4 h-4 text-pink-400"></i><span id="toastMessage">Ready</span>
+  </div>
+</div>
+
 <script>
-var CITIES=__CITIES__,JOBS=__JOBS__,FIELDS=__FIELDS__;
-var S={token:localStorage.getItem('t'),role:localStorage.getItem('r'),id:localStorage.getItem('i')};
-var MAP=null,MK=null,PICK=null,PH=null,LAYER=null,RES=[],ADS=[];
-function $(i){return document.getElementById(i)}
-function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]})}
-function toast(m,err){var t=$('toast');t.textContent=m;t.className='show'+(err?' err':'');clearTimeout(toast.h);toast.h=setTimeout(function(){t.className=''},3500)}
-function api(path,method,body){return fetch(path,{method:method||'GET',headers:{'Content-Type':'application/json','Authorization':'Bearer '+(S.token||'')},body:body?JSON.stringify(body):undefined}).then(function(r){return r.json().then(function(d){if(!d.ok)throw new Error(d.error||'خطأ');return d})})}
-function opts(l,sel,ph){return (ph?'<option value="">'+ph+'</option>':'')+l.map(function(x){return '<option value="'+esc(x)+'"'+(x===sel?' selected':'')+'>'+esc(x)+'</option>'}).join('')}
-function optsKV(l,sel,ph){return (ph?'<option value="">'+ph+'</option>':'')+l.map(function(x){return '<option value="'+x[0]+'"'+(x[0]===sel?' selected':'')+'>'+x[1]+'</option>'}).join('')}
-function cityNames(){return CITIES.map(function(c){return c[0]})}
-function field(label,inner,full){return '<label'+(full?' class="full"':'')+'>'+label+inner+'</label>'}
-function val(id){var e=$(id);return e?e.value.trim():''}
-function saveSession(d){S={token:d.token,role:d.role,id:d.id};localStorage.setItem('t',d.token);localStorage.setItem('r',d.role);localStorage.setItem('i',d.id)}
-function clearSession(){S={token:null,role:null,id:null};localStorage.clear()}
-function logout(){api('/api/logout','POST').catch(function(){}).then(function(){clearSession();location.hash='#/home';route()})}
-function killMap(){if(MAP){MAP.remove();MAP=null}MK=null;PICK=null;PH=null;LAYER=null;$('side').className=''}
-function tiles(m){L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',{maxZoom:19,attribution:'&copy; OpenStreetMap'}).addTo(m)}
-function cityXY(n){var c=CITIES.filter(function(x){return x[0]===n})[0];return c?[c[1],c[2]]:[31.79,-7.09]}
+// ───────────── Globals ─────────────
+var REGIONS = __REGIONS__, CONN_TYPES = __CONNTYPES__;
+var S = { token: localStorage.getItem('sp_t'), email: localStorage.getItem('sp_e') };
+var MAP=null, MK=null, LAYER=null, PICKMAP=null, PICKMK=null;
+var PEOPLE = [], RES = [], FILTER = 'all', SELECTED = null, EDIT_ID = null, DEL_ID = null;
 
-function nav(){var h='<a href="#/home">🏠 الرئيسية</a>';
- if(S.role==='user')h+='<a href="#/profile">👤 حسابي</a><a href="#" data-act="logout">خروج</a>';
- else if(S.role==='company')h+='<a href="#/dashboard">🏢 لوحة الشركة</a><a href="#" data-act="logout">خروج</a>';
- else h+='<a href="#/login">دخول</a><a href="#/register">تسجيل</a>';
- $('nav').innerHTML=h}
+// ───────────── Helpers ─────────────
+function $(id){ return document.getElementById(id); }
+function esc(s){ return String(s==null?'':s).replace(/[&<>"']/g,function(c){return{'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]}); }
+function toast(m, err){
+  var t = $('toast'); $('toastMessage').textContent = m;
+  t.style.opacity = '1';
+  t.querySelector('div').className = 'glass-panel px-4 py-2.5 rounded-2xl shadow-2xl text-xs font-semibold text-white border flex items-center gap-2 ' + (err?'bg-rose-900/95 border-rose-500/40':'bg-slate-900/95 border-pink-500/40');
+  clearTimeout(toast.h); toast.h = setTimeout(function(){ t.style.opacity='0'; }, 3500);
+}
+function api(path, method, body){
+  return fetch(path, {
+    method: method||'GET',
+    headers: { 'Content-Type':'application/json', 'Authorization':'Bearer '+(S.token||'') },
+    body: body ? JSON.stringify(body) : undefined
+  }).then(function(r){ return r.json().then(function(d){ if(!d.ok) throw new Error(d.error||'Error'); return d; }); });
+}
+function avatarOf(p){ return p.avatar || 'https://placehold.co/150x150/1e293b/ffffff?text='+encodeURIComponent(p.name||'?'); }
+function initIcons(){ if(window.lucide) lucide.createIcons(); }
+function saveSession(d){ S={token:d.token, email:d.email}; localStorage.setItem('sp_t',d.token); localStorage.setItem('sp_e',d.email); }
+function clearSession(){ S={token:null,email:null}; localStorage.removeItem('sp_t'); localStorage.removeItem('sp_e'); }
 
-function route(){var h=(location.hash||'#/home').slice(2).split('?')[0];killMap();nav();
- if((h==='profile'&&S.role!=='user')||(h==='dashboard'&&S.role!=='company')){location.hash='#/login';return}
- var f={home:vHome,login:vLogin,register:vRegister,reset:vReset,profile:vProfile,dashboard:vDash}[h]||vHome;f()}
-window.onhashchange=route;
+// ───────────── Auth ─────────────
+function switchAuthTab(k){
+  $('loginForm').classList.toggle('hidden', k!=='login');
+  $('registerForm').classList.toggle('hidden', k!=='register');
+  $('tabLoginBtn').className = k==='login' ? 'py-2 rounded-xl bg-slate-800 text-white shadow transition' : 'py-2 rounded-xl text-slate-400 hover:text-white transition';
+  $('tabRegisterBtn').className = k==='register' ? 'py-2 rounded-xl bg-slate-800 text-white shadow transition' : 'py-2 rounded-xl text-slate-400 hover:text-white transition';
+  initIcons();
+}
+function handleLogin(e){
+  e.preventDefault();
+  api('/api/login','POST',{ email:$('loginEmail').value.trim(), password:$('loginPassword').value })
+    .then(function(d){ saveSession(d); enterApp(); })
+    .catch(function(x){ toast(x.message, true); });
+}
+function handleRegister(e){
+  e.preventDefault();
+  api('/api/register','POST',{ name:$('regFullName').value.trim(), email:$('regEmail').value.trim(), password:$('regPassword').value })
+    .then(function(d){ saveSession(d); enterApp(); })
+    .catch(function(x){ toast(x.message, true); });
+}
+function quickDemo(){
+  // إنشاء حساب تجريبي فوري
+  var email = 'demo'+Math.floor(Math.random()*9999)+'@socialpulse.local';
+  api('/api/register','POST',{ name:'Demo User', email:email, password:'demo1234' })
+    .then(function(d){ saveSession(d); enterApp(); })
+    .catch(function(){
+      api('/api/login','POST',{ email:email, password:'demo1234' })
+        .then(function(d){ saveSession(d); enterApp(); })
+        .catch(function(x){ toast(x.message, true); });
+    });
+}
+function handleLogout(){
+  api('/api/logout','POST').catch(function(){}).then(function(){ clearSession(); location.reload(); });
+}
 
-/* ---------- Home ---------- */
-function vHome(){
- $('app').innerHTML='<div class="wrap"><h2>📢 إعلانات الشركات</h2><div class="row"><select id="hc" data-chg="ads">'+opts(cityNames(),'','كل المدن')+'</select></div><div id="ads" class="grid"></div></div>';
- api('/api/ads').then(function(d){ADS=d.ads;drawAds()}).catch(function(e){toast(e.message,1)})}
-function drawAds(){var c=$('hc').value;var l=ADS.filter(function(a){return !c||!a.city||a.city===c});
- $('ads').innerHTML=l.length?l.map(function(a){return '<div class="card"><h3>'+esc(a.title)+'</h3><p>'+esc(a.desc)+'</p><div class="mut">🏢 '+esc(a.company)+' · '+esc(a.field)+(a.city?' · 📍 '+esc(a.city):'')+'</div><a class="btn" href="tel:+'+esc(a.phone)+'">📞 +'+esc(a.phone)+'</a></div>'}).join(''):'<p class="mut">لا توجد إعلانات بعد</p>'}
+// ───────────── App lifecycle ─────────────
+function enterApp(){
+  $('authScreen').classList.add('hidden');
+  $('appShell').classList.remove('hidden');
+  $('currentUserEmail').textContent = S.email || '';
+  loadPeople().then(function(){ switchPage('map'); });
+  initIcons();
+}
+function switchPage(name){
+  ['map','search','add','manage'].forEach(function(n){
+    var el = $('page-'+n); if(el) el.classList.toggle('hidden', n!==name);
+  });
+  document.querySelectorAll('.nav-tab').forEach(function(b){
+    var on = b.getAttribute('data-nav')===name;
+    b.className = 'nav-tab px-3 py-1.5 rounded-xl text-xs font-semibold flex items-center gap-1.5 transition ' + (on?'bg-white text-slate-900 shadow':'text-slate-400 hover:text-white');
+  });
+  if(name==='map' && MAP) setTimeout(function(){ MAP.invalidateSize(); }, 100);
+  if(name==='search') renderDirectoryPage();
+  if(name==='manage') renderManageTable();
+  if(name==='add') initPicker();
+  initIcons();
+}
 
-/* ---------- Login / Reset ---------- */
-function vLogin(){$('app').innerHTML='<div class="wrap" style="max-width:460px"><h2>🔐 تسجيل الدخول</h2><div class="form">'+
- field('نوع الحساب','<select id="l_role">'+optsKV([['user','باحث عن عمل'],['company','شركة / مشغّل']],'user')+'</select>',1)+
- field('Gmail','<input id="l_email" type="email">',1)+field('كلمة السر','<input id="l_pw" type="password">',1)+
- '<button class="btn pri full" data-act="login">دخول</button><a class="mut full" href="#/reset">نسيت كلمة السر؟</a><a class="mut full" href="#/register">ليس لدي حساب</a></div></div>'}
-function doLogin(){api('/api/login','POST',{role:val('l_role'),email:val('l_email'),password:$('l_pw').value}).then(function(d){saveSession(d);location.hash=d.role==='company'?'#/dashboard':'#/profile'}).catch(function(e){toast(e.message,1)})}
+// ───────────── Map ─────────────
+function initMainMap(){
+  if(MAP) return;
+  MAP = L.map('mainMap').setView([31.79,-7.09], 5);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    maxZoom: 19, attribution: '&copy; OpenStreetMap &copy; CARTO'
+  }).addTo(MAP);
+  LAYER = L.featureGroup().addTo(MAP);
+  renderMarkers();
+}
+function makePin(p){
+  var html = '<div class="ig-marker-wrapper" data-pin="'+p.id+'">' +
+    (p.note?'<div class="ig-note-bubble">'+esc(p.note.slice(0,40))+'</div>':'') +
+    '<div class="w-[44px] h-[44px] rounded-full ig-ring-thick shadow-xl">' +
+    '<img src="'+esc(avatarOf(p))+'" class="w-full h-full object-cover rounded-full border-2 border-slate-950" onerror="this.src=\'https://placehold.co/100x100/1e293b/ffffff?text=U\'">' +
+    '</div></div>';
+  return L.divIcon({ className:'', html:html, iconSize:[44,44], iconAnchor:[22,50] });
+}
+function renderMarkers(){
+  if(!LAYER) return;
+  LAYER.clearLayers();
+  PEOPLE.forEach(function(p){
+    if(typeof p.lat!=='number' || typeof p.lng!=='number') return;
+    L.marker([p.lat, p.lng], { icon: makePin(p) })
+      .on('click', function(){ openProfile(p.id); })
+      .addTo(LAYER);
+  });
+  $('navDbCount').textContent = PEOPLE.length + ' People';
+  $('searchPageTotalCount').textContent = PEOPLE.length;
+}
+function resetMainMapView(){ if(MAP) MAP.setView([20,0], 2); }
+function cityXY(){ return [31.79,-7.09]; }
 
-function vReset(){$('app').innerHTML='<div class="wrap" style="max-width:460px"><h2>🔑 نسيت كلمة السر</h2><div class="form" id="rf">'+
- field('نوع الحساب','<select id="r_role">'+optsKV([['user','باحث عن عمل'],['company','شركة / مشغّل']],'user')+'</select>',1)+
- field('Gmail','<input id="r_email" type="email">',1)+'<button class="btn pri full" data-act="resetReq">إرسال الرمز</button>'+
- '<div id="r2" class="hide full" style="display:grid;gap:12px">'+field('الرمز المرسل إلى بريدك','<input id="r_code">',1)+field('كلمة السر الجديدة','<input id="r_pw" type="password">',1)+'<button class="btn pri" data-act="resetVer">تغيير كلمة السر</button></div></div></div>'}
+// ───────────── Profile popup ─────────────
+function openProfile(id){
+  var p = PEOPLE.filter(function(x){return x.id===id})[0];
+  if(!p) return;
+  SELECTED = p;
+  $('popupAvatar').src = avatarOf(p);
+  $('popupName').textContent = p.name;
+  $('popupHandle').textContent = '@' + (p.handle||'user');
+  $('popupAddress').textContent = p.address + ', ' + p.cityCountry;
+  $('popupNote').textContent = '"' + (p.note||'—') + '"';
+  $('popupBio').textContent = p.bio||'';
+  $('popupRegionBadge').textContent = p.region||'Region';
+  var conns = (p.connections||[]).map(function(c){
+    return Object.assign({}, c, { person: PEOPLE.filter(function(x){return x.id===c.target})[0] });
+  }).filter(function(c){return c.person});
+  $('popupConnCount').textContent = conns.length;
+  renderPopupConnections(conns);
+  $('profilePopup').classList.remove('hidden');
+  $('networkLegendBanner').classList.remove('hidden');
+  $('legendFocusName').textContent = p.name;
+  if(MAP) MAP.setView([p.lat, p.lng], 12);
+  initIcons();
+}
+function renderPopupConnections(conns){
+  var f = FILTER==='all' ? conns : conns.filter(function(c){return c.type===FILTER});
+  var el = $('popupConnectionsList');
+  if(!f.length){ el.innerHTML = '<p class="text-xs text-slate-400 italic">No connections.</p>'; return; }
+  el.innerHTML = f.map(function(c){
+    var color = c.type==='family'?'amber-400':c.type==='friend'?'sky-400':'rose-500';
+    return '<div class="flex items-center gap-2 p-2 rounded-xl bg-slate-800/60 hover:bg-slate-800 cursor-pointer" onclick="openProfile(\''+c.target+'\')">'+
+      '<img src="'+esc(avatarOf(c.person))+'" class="w-9 h-9 rounded-full object-cover">'+
+      '<div class="flex-1 min-w-0"><div class="text-xs font-bold text-white truncate">'+esc(c.person.name)+'</div>'+
+      '<div class="text-[10px] text-'+color+' font-semibold">'+c.type+'</div></div></div>';
+  }).join('');
+}
+function setPopupConnFilter(t){
+  FILTER = t;
+  document.querySelectorAll('.pfilter-btn').forEach(function(b){
+    var on = b.getAttribute('data-pfilter')===t;
+    b.className = 'pfilter-btn py-1.5 rounded-lg ' + (on?'bg-slate-800 text-white shadow-sm':'text-slate-400');
+  });
+  if(SELECTED) openProfile(SELECTED.id);
+}
+function closeProfilePopup(){
+  $('profilePopup').classList.add('hidden');
+  $('networkLegendBanner').classList.add('hidden');
+  SELECTED = null;
+}
+function fitNetworkBounds(){ if(SELECTED && MAP) MAP.setView([SELECTED.lat, SELECTED.lng], 11); }
+function zoomToSelectedPin(){ if(SELECTED && MAP) MAP.setView([SELECTED.lat, SELECTED.lng], 15); }
 
-/* ---------- Register ---------- */
-function vRegister(){$('app').innerHTML='<div class="wrap"><h2>📝 إنشاء حساب</h2><div class="tabs"><button class="on" data-reg="user">باحث عن عمل</button><button data-reg="company">شركة / مشغّل</button></div><div id="rbody"></div></div>';regTab('user')}
-function regTab(k){killMap();var bs=document.querySelectorAll('[data-reg]');for(var i=0;i<bs.length;i++)bs[i].className=bs[i].dataset.reg===k?'on':'';
- if(k==='user'){$('rbody').innerHTML=userForm(null,true)+'<p><button class="btn pri" data-act="regUser">تسجيل</button></p>';initPicker(null)}
- else $('rbody').innerHTML='<div class="form">'+field('اسم الشركة / العمل','<input id="c_name">')+field('مجال العمل','<select id="c_field">'+opts(FIELDS,'','اختر')+'</select>')+field('مكان الشركة (المدينة)','<select id="c_place">'+opts(cityNames(),'','اختر')+'</select>')+field('رقم الشركة','<input id="c_phone" type="tel">')+field('Gmail','<input id="c_email" type="email">')+field('كلمة السر','<input id="c_pw" type="password">')+'</div><p><button class="btn pri" data-act="regCompany">تسجيل الشركة</button></p>'}
+// ───────────── Search / directory ─────────────
+function renderDirectoryPage(){
+  if(!$('directoryCardsGrid')) return;
+  var q = ($('directorySearchInput').value||'').toLowerCase();
+  var reg = $('directoryRegionFilter').value;
+  var f = PEOPLE.filter(function(p){
+    if(reg!=='all' && p.region!==reg) return false;
+    if(!q) return true;
+    return (p.name||'').toLowerCase().includes(q) ||
+           (p.handle||'').toLowerCase().includes(q) ||
+           (p.address||'').toLowerCase().includes(q) ||
+           (p.cityCountry||'').toLowerCase().includes(q);
+  });
+  $('directoryCardsGrid').innerHTML = f.length ? f.map(function(p){
+    return '<div class="glass-panel rounded-2xl p-4 cursor-pointer hover:border-pink-500/50 transition" onclick="switchPage(\'map\');openProfile(\''+p.id+'\')">'+
+      '<div class="flex items-center gap-3">'+
+      '<div class="w-14 h-14 rounded-full ig-ring-thick shrink-0"><img src="'+esc(avatarOf(p))+'" class="w-full h-full object-cover rounded-full border-2 border-slate-950"></div>'+
+      '<div class="min-w-0"><div class="text-sm font-bold text-white truncate">'+esc(p.name)+'</div>'+
+      '<div class="text-xs text-pink-500">@'+esc(p.handle||'')+'</div>'+
+      '<div class="text-[11px] text-slate-400 truncate">'+esc(p.cityCountry||'')+'</div></div></div></div>';
+  }).join('') : '<p class="text-xs text-slate-400 italic col-span-3">No results.</p>';
+  initIcons();
+}
 
-function userForm(u,reg){u=u||{};return '<div class="form">'+field('الاسم الكامل','<input id="f_name" value="'+esc(u.name)+'">')+
- (reg?field('Gmail','<input id="f_email" type="email">')+field('كلمة السر','<input id="f_pw" type="password">'):field('كلمة سر جديدة (اختياري)','<input id="f_pw" type="password">'))+
- field('السن','<input id="f_age" type="number" min="16" max="80" value="'+esc(u.age)+'">')+
- field('الجنس','<select id="f_gender">'+optsKV([['homme','رجل'],['femme','امرأة']],u.gender,'اختر')+'</select>')+
- field('رقم الواتساب','<input id="f_wa" type="tel" value="'+esc(u.whatsapp?'0'+u.whatsapp.slice(3):'')+'">')+
- field('رقم الهاتف','<input id="f_ph" type="tel" value="'+esc(u.phone?'0'+u.phone.slice(3):'')+'">')+
- field('المدينة','<select id="f_city" data-chg="city">'+opts(cityNames(),u.city,'اختر')+'</select>')+
- field('المهنة','<select id="f_job">'+opts(JOBS,u.job,'اختر')+'</select>')+
- field('الصورة الشخصية','<input id="f_photo" type="file" accept="image/*" data-chg="photo"><img id="f_prev" class="prev" src="'+(u.pv?'/photo/'+u.id+'.jpg?v='+u.pv:'')+'">',1)+
- '<div class="full"><div class="mut" style="margin-bottom:6px">📍 اضغط على الخريطة لتحديد مكانك</div><div id="pmap" class="map sm"></div><p style="margin-top:8px"><button type="button" class="btn" data-act="geo">📍 موقعي الحالي</button></p></div></div>'}
-function initPicker(u){var c=u&&u.lat?[u.lat,u.lng]:[31.79,-7.09];MAP=L.map('pmap').setView(c,u&&u.lat?13:5);tiles(MAP);
- if(u&&u.lat)setPick(u.lat,u.lng,false);MAP.on('click',function(e){setPick(e.latlng.lat,e.latlng.lng,false)})}
-function setPick(lat,lng,zoom){PICK={lat:lat,lng:lng};if(MK)MK.setLatLng([lat,lng]);else MK=L.marker([lat,lng]).addTo(MAP);if(zoom)MAP.setView([lat,lng],14)}
-function geo(){if(!navigator.geolocation)return toast('المتصفح لا يدعم تحديد الموقع',1);navigator.geolocation.getCurrentPosition(function(p){setPick(p.coords.latitude,p.coords.longitude,true)},function(){toast('تعذر تحديد الموقع',1)})}
-function pickPhoto(inp){var f=inp.files[0];if(!f)return;var fr=new FileReader();fr.onload=function(){var im=new Image();im.onload=function(){var k=Math.min(1,320/Math.max(im.width,im.height));var c=document.createElement('canvas');c.width=Math.round(im.width*k);c.height=Math.round(im.height*k);c.getContext('2d').drawImage(im,0,0,c.width,c.height);PH=c.toDataURL('image/jpeg',0.8);$('f_prev').src=PH};im.src=fr.result};fr.readAsDataURL(f)}
-function collectUser(){return {name:val('f_name'),age:val('f_age'),gender:val('f_gender'),whatsapp:val('f_wa'),phone:val('f_ph'),city:val('f_city'),job:val('f_job'),lat:PICK?PICK.lat:null,lng:PICK?PICK.lng:null,photo:PH||undefined}}
-
-/* ---------- Profile ---------- */
-function vProfile(){$('app').innerHTML='<div class="wrap"><h2>👤 بياناتي</h2><div id="pb">...</div></div>';
- api('/api/me').then(function(d){$('pb').innerHTML=userForm(d.user,false)+'<p style="display:flex;gap:8px;margin-top:12px"><button class="btn pri" data-act="saveUser">💾 حفظ التعديلات</button><button class="btn red" data-act="delUser">🗑️ حذف حسابي</button></p>';initPicker(d.user)}).catch(function(e){toast(e.message,1);if(/دخول/.test(e.message)){clearSession();location.hash='#/login'}})}
-
-/* ---------- Company dashboard ---------- */
-function vDash(){$('app').innerHTML='<div class="wrap"><div class="row between"><h2>🏢 لوحة الشركة</h2><button class="btn pri" data-act="wf">▶️ تشغيل Workflow</button></div>'+
- '<div class="tabs"><button class="on" data-tab="map">🗺️ البحث</button><button data-tab="ads">📢 إعلاناتي</button><button data-tab="log">📜 السجل</button></div>'+
- '<div id="p_map"><div class="row">'+field('المدينة','<select id="s_city">'+opts(cityNames(),'','كل المدن')+'</select>')+
- field('الجنس','<select id="s_gender">'+optsKV([['homme','رجال'],['femme','نساء']],'','الكل')+'</select>')+
- field('السن من','<input id="s_minAge" type="number" min="16" max="80">')+field('إلى','<input id="s_maxAge" type="number" min="16" max="80">')+
- field('المهنة','<select id="s_job">'+opts(JOBS,'','كل المهن')+'</select>')+'<button class="btn pri" data-act="search">🔍 بحث</button></div>'+
- '<div id="dmap" class="map"></div><h3 style="margin-top:14px" id="rc"></h3><div id="rl" class="grid"></div></div>'+
- '<div id="p_ads" class="hide"></div><div id="p_log" class="hide"></div></div>';
- MAP=L.map('dmap').setView([31.79,-7.09],5);tiles(MAP);LAYER=L.featureGroup().addTo(MAP);doSearch()}
-function pin(u){return L.divIcon({className:'',html:'<div class="pin">'+(u.pv?'<img src="/photo/'+u.id+'.jpg?v='+u.pv+'">':'<span>👤</span>')+'</div>',iconSize:[44,44],iconAnchor:[22,22]})}
-function doSearch(){var q=['city','gender','minAge','maxAge','job'].map(function(k){return k+'='+encodeURIComponent(val('s_'+k))}).join('&');
- api('/api/search?'+q).then(function(d){RES=d.users;LAYER.clearLayers();
-  RES.forEach(function(u){L.marker([u.lat,u.lng],{icon:pin(u)}).on('click',function(){openUser(u.id)}).addTo(LAYER)});
-  var c=val('s_city');if(RES.length)MAP.fitBounds(LAYER.getBounds().pad(0.2),{maxZoom:14});else if(c)MAP.setView(cityXY(c),12);
-  $('rc').textContent='النتائج: '+RES.length;
-  $('rl').innerHTML=RES.map(function(u){return '<div class="card" style="cursor:pointer" data-open="'+u.id+'"><div style="display:flex;gap:10px;align-items:center">'+(u.pv?'<img class="prev" style="width:50px;height:50px" src="/photo/'+u.id+'.jpg?v='+u.pv+'">':'<span style="font-size:28px">👤</span>')+'<div><b>'+esc(u.name)+'</b><div class="mut">'+esc(u.job)+' · '+u.age+' سنة · '+esc(u.city)+'</div></div></div></div>'}).join('')}).catch(function(e){toast(e.message,1)})}
-function openUser(id){var u=RES.filter(function(x){return x.id===id})[0];if(!u)return;var s=$('side');s.className='open';s.innerHTML='<p class="mut">...</p>';
- api('/api/company/view','POST',{id:u.id,city:u.city}).then(function(d){var x=d.user;
-  s.innerHTML='<button class="btn x" data-close>✕</button>'+(x.pv?'<img class="big" src="/photo/'+x.id+'.jpg?v='+x.pv+'">':'')+'<h3>'+esc(x.name)+'</h3><div>'+esc(x.job)+'</div><div class="mut">'+x.age+' سنة · '+(x.gender==='femme'?'امرأة':'رجل')+' · 📍 '+esc(x.city)+'</div>'+
-  '<a class="btn wa" target="_blank" href="https://wa.me/'+esc(x.whatsapp)+'">💬 واتساب +'+esc(x.whatsapp)+'</a><a class="btn" href="tel:+'+esc(x.phone)+'">📞 +'+esc(x.phone)+'</a><a class="btn" href="mailto:'+esc(x.email)+'">✉️ '+esc(x.email)+'</a><p class="mut">تم تسجيل هذا الاطلاع في سجل شركتك.</p>'}).catch(function(e){s.className='';toast(e.message,1)})}
-function dashTab(k){['map','ads','log'].forEach(function(n){$('p_'+n).className=n===k?'':'hide'});var bs=document.querySelectorAll('[data-tab]');for(var i=0;i<bs.length;i++)bs[i].className=bs[i].dataset.tab===k?'on':'';
- if(k==='map'&&MAP)setTimeout(function(){MAP.invalidateSize()},50);if(k==='ads')loadMyAds();if(k==='log')loadLog()}
-function loadMyAds(){$('p_ads').innerHTML='<div class="form">'+field('عنوان الإعلان','<input id="a_title">',1)+field('الوصف','<textarea id="a_desc" rows="3"></textarea>',1)+field('المدينة (اختياري)','<select id="a_city">'+opts(cityNames(),'','كل المدن')+'</select>')+'<button class="btn pri" data-act="addAd">نشر الإعلان</button></div><div id="myads" class="grid" style="margin-top:14px"></div>';
- api('/api/ads').then(function(d){var l=d.ads.filter(function(a){return a.slug===S.id});$('myads').innerHTML=l.map(function(a){return '<div class="card"><h3>'+esc(a.title)+'</h3><p>'+esc(a.desc)+'</p><button class="btn red" data-delad="'+a.id+'">حذف</button></div>'}).join('')||'<p class="mut">لا توجد إعلانات</p>'})}
-function loadLog(){$('p_log').innerHTML='...';api('/api/company/log').then(function(d){$('p_log').innerHTML='<table><tr><th>الوقت</th><th>النوع</th><th>التفاصيل</th></tr>'+d.log.map(function(e){var t=e.type==='search'?'🔍 بحث':e.type==='view'?'👁️ اطلاع':'▶️ Workflow';var det=e.type==='search'?'نتائج: '+e.count+' ['+[e.q.city,e.q.gender,e.q.job,e.q.minAge,e.q.maxAge].filter(Boolean).join(' / ')+']':e.type==='view'?esc(e.name)+' — '+esc(e.city):esc(e.file);return '<tr><td>'+new Date(e.t).toLocaleString('fr-FR')+'</td><td>'+t+'</td><td>'+det+'</td></tr>'}).join('')+'</table>'}).catch(function(e){toast(e.message,1)})}
-
-/* ---------- Events ---------- */
-document.addEventListener('click',function(e){
- var t=e.target.closest('[data-act],[data-reg],[data-tab],[data-open],[data-close],[data-delad]');if(!t)return;
- if(t.dataset.reg){return regTab(t.dataset.reg)}
- if(t.dataset.tab){return dashTab(t.dataset.tab)}
- if(t.dataset.open){return openUser(t.dataset.open)}
- if(t.hasAttribute('data-close')){$('side').className='';return}
- if(t.dataset.delad){return api('/api/ads','DELETE',{id:t.dataset.delad}).then(loadMyAds).catch(function(x){toast(x.message,1)})}
- var a=t.dataset.act;if(a==='logout'){e.preventDefault();return logout()}
- if(a==='login')return doLogin();
- if(a==='geo')return geo();
- if(a==='search')return doSearch();
- if(a==='resetReq')return api('/api/reset/request','POST',{role:val('r_role'),email:val('r_email')}).then(function(){$('r2').className='full';toast('إذا كان البريد مسجلا سيصلك رمز')}).catch(function(x){toast(x.message,1)});
- if(a==='resetVer')return api('/api/reset/verify','POST',{role:val('r_role'),email:val('r_email'),code:val('r_code'),newPassword:$('r_pw').value}).then(function(){toast('تم تغيير كلمة السر');location.hash='#/login'}).catch(function(x){toast(x.message,1)});
- if(a==='regUser'){var b=collectUser();b.email=val('f_email');b.password=$('f_pw').value;return api('/api/register/user','POST',b).then(function(d){saveSession(d);toast('تم التسجيل');location.hash='#/profile'}).catch(function(x){toast(x.message,1)})}
- if(a==='regCompany')return api('/api/register/company','POST',{name:val('c_name'),field:val('c_field'),place:val('c_place'),phone:val('c_phone'),email:val('c_email'),password:$('c_pw').value}).then(function(d){saveSession(d);toast('تم التسجيل');location.hash='#/dashboard'}).catch(function(x){toast(x.message,1)});
- if(a==='saveUser'){var u=collectUser();if($('f_pw').value)u.newPassword=$('f_pw').value;return api('/api/user','PUT',u).then(function(){PH=null;toast('تم الحفظ')}).catch(function(x){toast(x.message,1)})}
- if(a==='delUser'){if(!confirm('هل أنت متأكد من حذف حسابك نهائيا؟'))return;return api('/api/user','DELETE').then(function(){clearSession();toast('تم حذف الحساب');location.hash='#/home';route()}).catch(function(x){toast(x.message,1)})}
- if(a==='wf')return api('/api/workflow/run','POST').then(function(){toast('تم تشغيل Workflow')}).catch(function(x){toast(x.message,1)});
- if(a==='addAd')return api('/api/ads','POST',{title:val('a_title'),desc:val('a_desc'),city:val('a_city')}).then(function(){toast('تم نشر الإعلان');loadMyAds()}).catch(function(x){toast(x.message,1)});
-});
-document.addEventListener('change',function(e){var k=e.target.dataset&&e.target.dataset.chg;if(!k)return;
- if(k==='ads')drawAds();
- if(k==='photo')pickPhoto(e.target);
- if(k==='city'&&MAP&&e.target.value){MAP.setView(cityXY(e.target.value),12)}});
-route();
-</script></body></html>`;
+// ───────────── Add person ─────────────
+function initPicker(){
+  if(PICKMAP) return;
+  PICKMAP = L.map('addPickerMap').setView([33.9981,-6.8498], 12);
+  L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+    maxZoom:19, attribution:'&copy; OpenStreetMap &copy; CARTO'
+  }).addTo(PICKMAP);
+  function upd(lat,lng){
+    $('addLat').value = lat.toFixed(6);
+    $('addLng').value = lng.toFixed(6);
+    if(PICKMK) PICKMK.setLatLng([lat,lng]);
+    else PICKMK = L.marker([lat,lng]).addTo(PICKMAP);
+  }
+  PICKMAP.on('click', function(e){ upd(e.latlng.lat, e.latlng.lng); });
+  upd(33.9981,-6.8498);
+}
+function handleAddNewPerson(e){
+  e.preventDefault();
+  var body = {
+    name: $('addName').value.trim(),
+    handle: $('addHandle').value.trim().replace(/^@/,''),
+    avatar: $('addAvatarUrl').value.trim(),
+    address: $('addAddress').value.trim(),
+    cityCountry: $('addCityCountry').value.trim(),
+    region: $('addMacroRegion').value,
+    lat: parseFloat($('addLat').value),
+    lng: parseFloat($('addLng').value),
+    note: $('addNote').value.trim(),
+    bio: $('addBio').value.trim(),
+    connections: []
+  };
+  api('/api/people','POST',body

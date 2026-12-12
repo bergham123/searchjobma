@@ -499,7 +499,7 @@ function vDash(){$('app').innerHTML='<div class="wrap"><div class="row between">
  field('المهنة','<select id="s_job">'+opts(JOBS,'','كل المهن')+'</select>')+'<button class="btn pri" data-act="search">🔍 بحث</button></div>'+
  '<div id="dmap" class="map"></div><h3 style="margin-top:14px" id="rc"></h3><div id="rl" class="grid"></div></div>'+
  '<div id="p_ads" class="hide"></div><div id="p_log" class="hide"></div></div>';
- MAP=L.map('dmap').setView([31.79,-7.09],5);tiles(MAP);LAYER=L.layerGroup().addTo(MAP);doSearch()}
+ MAP=L.map('dmap').setView([31.79,-7.09],5);tiles(MAP);LAYER=L.featureGroup().addTo(MAP);doSearch()}
 function pin(u){return L.divIcon({className:'',html:'<div class="pin">'+(u.pv?'<img src="/photo/'+u.id+'.jpg?v='+u.pv+'">':'<span>👤</span>')+'</div>',iconSize:[44,44],iconAnchor:[22,22]})}
 function doSearch(){var q=['city','gender','minAge','maxAge','job'].map(function(k){return k+'='+encodeURIComponent(val('s_'+k))}).join('&');
  api('/api/search?'+q).then(function(d){RES=d.users;LAYER.clearLayers();

@@ -242,5 +242,17 @@
    "job": ""
   },
   "count": 1
+ },
+ {
+  "t": "2026-12-12T16:16:33.833Z",
+  "type": "search",
+  "q": {
+   "city": "El Jadida",
+   "gender": "",
+   "minAge": "",
+   "maxAge": "",
+   "job": ""
+  },
+  "count": 0
  }
 ]
